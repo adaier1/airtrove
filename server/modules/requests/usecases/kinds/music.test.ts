@@ -333,7 +333,7 @@ describe('the item a member marks an album or a song on', () => {
     const describe = vi.fn(async (placement: { items: Array<{ key: { externalId: string } }> }) =>
       placement.items.map((item) => `item:${item.key.externalId}`),
     )
-    ;(deps as unknown as { libraryCatalog: unknown }).libraryCatalog = { describe }
+    ;(deps as unknown as { libraryCatalog: unknown }).libraryCatalog = { describe, find: async () => null }
     return { deps, known, detailsSpy, describe }
   }
   const recording = (overrides: Record<string, unknown> = {}) =>
@@ -346,18 +346,18 @@ describe('the item a member marks an album or a song on', () => {
       ...overrides,
     }) as never
 
-  it('describes an album with its tracks from details already read, and names the album', async () => {
+  it('describes an album with its tracks, and names the album', async () => {
     const { deps, detailsSpy, describe: described } = catalogDeps()
-    const itemId = await music.library.itemOf(deps, ALBUM_KEY, { read: { album: { ...album(), degraded: false } } })
-    expect(detailsSpy).not.toHaveBeenCalled()
+    const itemId = await music.library.itemOf(deps, ALBUM_KEY)
+    expect(detailsSpy).toHaveBeenCalledOnce()
     expect(itemId).toBe(`item:${GROUP}`)
     expect(described.mock.calls[0]?.[0]).toMatchObject({ collection: 'music', siblings: [expect.anything()] })
   })
 
   it('describes an album without tracks on its own', async () => {
     const { deps, describe: described } = catalogDeps()
-    const empty = { ...album({ media: [] as never }), degraded: false }
-    expect(await music.library.itemOf(deps, ALBUM_KEY, { read: { album: empty } })).toBe(`item:${GROUP}`)
+    deps.musicDetail.album = (async () => album({ media: [] as never })) as never
+    expect(await music.library.itemOf(deps, ALBUM_KEY)).toBe(`item:${GROUP}`)
     expect(described.mock.calls[0]?.[0]).not.toHaveProperty('siblings')
   })
 
