@@ -3,10 +3,21 @@ import { normalizeTitle } from '@shared/media-names'
 import type { LeftOutFile, LeftOutReason } from '@shared/types/acquisition'
 import type { ResolvedStorageDirectories, StorageDirectories } from '@shared/types/storage'
 
+export interface FileTags {
+  album?: string
+  albumArtist?: string
+  artist?: string
+  title?: string
+  discNumber?: number
+  trackNumber?: number
+}
+
 export interface DownloadedFile {
   path: string
   sizeBytes: number
   fileIdx: number | null
+  tags?: FileTags
+  durationMs?: number
 }
 
 export type FileClass = 'video' | 'audio' | 'book'
@@ -171,9 +182,11 @@ function contentTypeOf(path: string, accept: readonly FileClass[]): string | nul
 
 export const nameKey = normalizeTitle
 
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+
 export function containsPhrase(haystack: string, needle: string): boolean {
   if (!needle) return false
-  if (/[一-鿿]/u.test(needle)) return haystack.includes(needle)
+  if (CJK.test(needle)) return haystack.includes(needle)
   return ` ${haystack} `.includes(` ${needle} `)
 }
 
