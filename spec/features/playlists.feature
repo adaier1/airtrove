@@ -16,6 +16,7 @@ Feature: Playlists
     When a Jellyfin client lists the member's playlists
     Then it reads the playlist of songs as an audio playlist
     And it reads the playlist of films as a video playlist
+    And it reads an empty playlist it created for audio as an audio playlist
 
   @playlists/private @unit
   Scenario: A playlist belongs to the member who made it
