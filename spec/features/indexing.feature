@@ -91,3 +91,26 @@ Feature: Indexing
     Given a Torznab indexer
     When it is searched
     Then each result becomes a release with its seeders, size and magnet link, and the indexer's key is never in a link
+    And a result the indexer marks as an HTTP download becomes a file release with its download link
+
+  @indexing/http-release @unit
+  Scenario: A release served as a file at a web link is fetched without seeders
+    Given an indexer that offers releases as files to download over HTTP, with no magnet and no seeders
+    When the rules choose a release
+    Then such a release is acceptable without seeders, graded by the format or quality its title names, and still matched by its title
+    And it is downloaded from its link on a download node
+    And a release whose files were refused is not chosen again
+
+  @indexing/file-index-serves-songs @api
+  Scenario: An index added as a Torznab indexer serves songs as file downloads
+    Given an index of songs, added on Indexers as a Torznab indexer, that lists each song once per format as a file to download
+    When a member's song request is fulfilled
+    Then the indexer is searched for the song, the best format the rules want is picked without seeders
+    And a download node is given the file's link to download, with no magnet
+
+  @indexing/http-release-to-device @unit
+  Scenario: A release served as a file downloads to the device through Airtrove
+    Given a release an indexer serves as a file at a web link
+    When an administrator downloads it to their device from the release search
+    Then the browser gets the file through Airtrove's own link, named by the name the index gives it
+    And the index's link and key never reach the browser

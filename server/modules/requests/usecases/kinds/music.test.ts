@@ -1,6 +1,6 @@
 import type { ArchivedFile } from '@server/kernel/domain/media-file'
 import { NoArchivableFilesError } from '@server/kernel/errors'
-import type { DownloadRecord } from '@server/modules/acquisition'
+import { type DownloadRecord, songSearchPlan } from '@server/modules/acquisition'
 import type { MusicLibraryAlbumRecord } from '@server/modules/library/ports'
 import { createMemoryLibraryCatalog } from '@server/modules/library/testing'
 import { testMediaKinds } from '@server/test-support/media-kinds'
@@ -195,19 +195,6 @@ describe('music kind', () => {
       externalIds: [{ provider: 'airmeta-song', externalId: 'mb-6b9ebfb6-2d84-4a10-91c6-9fb2b3e9e1f4' }],
     })
     expect(await locate(deps, { ...song, mediaKey: 'netease:track:2', objectKey: 'Music/x/a.flac' })).toBeNull()
-
-    const download = (resourceKey: string) =>
-      ({ id: 'd', resourceKind: 'music_track', resourceKey, spec: { title: 'song' } }) as unknown as DownloadRecord
-    expect(await music.acquisition.archiveSubject(deps, download('netease:track:1'))).toMatchObject({
-      kind: 'album',
-      title: 'OK Computer',
-      artist: 'Radiohead',
-      year: 1997,
-      songKey: RECORDING,
-    })
-    await expect(music.acquisition.archiveSubject(deps, download('netease:track:2'))).rejects.toBeInstanceOf(
-      NoArchivableFilesError,
-    )
   })
 
   it("keeps the resolution a lossless file's release names", async () => {
@@ -324,6 +311,44 @@ describe('music kind', () => {
     })
     expect(music.library.itemKey(`airmeta:artist:mb-${ARTIST}`)).toMatchObject({ type: 'MusicArtist' })
     expect(music.library.itemKey('tmdb:movie:1')).toBeNull()
+  })
+})
+
+describe('song search [spec: music/get/song-from-indexers]', () => {
+  const SONG = 'airmeta:song:mb-6b9ebfb6-2d84-4a10-91c6-9fb2b3e9e1f4'
+
+  it('searches for a song by its artist and title, matches it by its names, and files it on its album', () => {
+    expect(
+      songSearchPlan({
+        songKey: SONG,
+        albumKey: ALBUM_KEY,
+        title: '偏執狂安卓',
+        artists: ['Radiohead', 'Thom Yorke'],
+        lengthMs: null,
+        disambiguation: null,
+      }),
+    ).toEqual({
+      display: { title: '偏執狂安卓', year: null, imageUrl: null },
+      mediaKind: 'music',
+      target: {
+        kind: 'music',
+        subject: {
+          titles: ['偏執狂安卓', '偏执狂安卓'],
+          creators: ['Radiohead', 'Thom Yorke'],
+          year: null,
+          imdbId: null,
+          tmdbId: null,
+        },
+      },
+      inputs: [
+        { query: 'Radiohead 偏執狂安卓', searchType: 'audiosearch', categories: [3000, 3040] },
+        { query: 'Radiohead 偏執狂安卓', searchType: 'audiosearch' },
+      ],
+      unreleased: false,
+      fileAs: { mediaKey: ALBUM_KEY, songKey: SONG },
+    })
+    const unfiled = { songKey: SONG, albumKey: null, title: 'x', artists: [], lengthMs: null, disambiguation: null }
+    expect(songSearchPlan(unfiled)).toBeNull()
   })
 })
 
@@ -509,7 +534,7 @@ describe('music requests', () => {
     }
     const downloading = {
       ...base,
-      downloads: async () => [{ resourceKind: 'release', status: 'running' } as DownloadRecord],
+      downloads: async () => [{ resourceKind: 'release', status: 'running', spec: {} } as DownloadRecord],
     } as never
     expect(await music.request.fulfil(downloading)).toEqual({ kind: 'skipped' })
     expect(note).toHaveBeenCalledWith(expect.objectContaining({ nextSearchAt: null }))

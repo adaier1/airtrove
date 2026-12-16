@@ -1,14 +1,14 @@
 import { NoArchivableFilesError } from '@server/kernel/errors'
 import { isAlbumKey, type MusicLibraryKind } from '@server/modules/library'
-import { creditNames, readMusicAlbum } from '@server/modules/metadata'
-import { isValidDownloadSubdirectory } from '@shared/download-metadata'
+import { creditNames, readMusicAlbum, readMusicRecording } from '@server/modules/metadata'
 import type { ReleaseSubject } from '@shared/fulfilment-rules'
+import { airMetaIdOf } from '@shared/media-key'
 import { musicBrainzId } from '@shared/music-external-ids'
 import { otherNameQueries, writtenVariants } from '@shared/release-names'
 import type { MusicAlbumDetails } from '@shared/types/metadata'
-import { baseName, contentTypeForExtension, extensionOf } from '../archive'
+import type { WantedSong } from '../../ports'
 import { albumWork } from './album-archive'
-import type { AcquisitionKind } from './kind'
+import type { AcquisitionKind, SearchPlan } from './kind'
 
 export function createMusicAcquisitionKind(library: MusicLibraryKind): AcquisitionKind {
   return {
@@ -16,41 +16,12 @@ export function createMusicAcquisitionKind(library: MusicLibraryKind): Acquisiti
 
     async archiveSubject(deps, download) {
       let albumKey = download.resourceKey
-      let songKey: string | null = null
-      let sourceSong: { title: string; artists: string[] } | undefined
-      if (download.resourceKind === 'music_track') {
-        const { title, sourceType, targetSubdirectory } = download.spec
-        if (
-          sourceType === 'http' &&
-          download.resourceRef === `music-track:${download.resourceKey}` &&
-          targetSubdirectory
-        ) {
-          if (!title || title !== baseName(title) || !isValidDownloadSubdirectory(targetSubdirectory))
-            throw new NoArchivableFilesError()
-          const resolvedExtension = extensionOf(title)
-          return {
-            kind: 'album',
-            accept: ['audio'],
-            duplicates: 'refuse',
-            resolvedFormat: {
-              fileClass: 'audio',
-              contentType: contentTypeForExtension(resolvedExtension, 'audio') ?? 'audio/mpeg',
-            },
-            identify: (files, directories, fileCount) =>
-              files.map((file) => {
-                if (fileCount > 1) return { file, reason: 'duplicate-position' }
-                if (resolvedExtension === 'm4b') return { file, reason: 'wrong-format' }
-                return { file, path: `${directories.music}/${targetSubdirectory}/${title}`, position: 'track' }
-              }),
-          }
-        }
-        const song = await deps.songsRepo.findByMediaKey(download.resourceKey)
-        const match = song?.identity
-        if (match?.status !== 'matched' || !match.albumKey || !isAlbumKey(match.albumKey) || !match.songKey)
-          throw new NoArchivableFilesError()
-        albumKey = match.albumKey
-        songKey = match.songKey
-        if (song?.title) sourceSong = { title: song.title, artists: song.artists ?? [] }
+      let songKey = download.spec.songKey ?? null
+      if (airMetaIdOf(download.resourceKey, 'song')) {
+        const recording = await readMusicRecording(deps, download.resourceKey).catch(() => null)
+        if (!recording?.album) throw new NoArchivableFilesError()
+        albumKey = recording.album.mediaKey
+        songKey = download.resourceKey
       } else if (!isAlbumKey(albumKey)) return null
 
       const album = await readMusicAlbum(deps, albumKey).catch(() => null)
@@ -86,10 +57,7 @@ export function createMusicAcquisitionKind(library: MusicLibraryKind): Acquisiti
         throw new NoArchivableFilesError()
       }
       if (!catalog.known) await library.describeAlbum(deps, catalog).catch(() => undefined)
-      const sourceTrack =
-        download.spec.sourceType === 'http' && download.resourceRef === `music-track:${download.resourceKey}`
-          ? matchingTracks[0]
-          : undefined
+      const sourceTrack = songKey ? matchingTracks[0] : undefined
       return albumWork({
         title: album.title,
         artist: album.artist,
@@ -98,7 +66,6 @@ export function createMusicAcquisitionKind(library: MusicLibraryKind): Acquisiti
         releaseTitle: download.spec.title ?? '',
         tracks,
         songKey,
-        sourceSong,
         sourceTrack,
       })
     },
@@ -137,6 +104,31 @@ export function createMusicAcquisitionKind(library: MusicLibraryKind): Acquisiti
         unreleased: false,
       }
     },
+  }
+}
+
+export function songSearchPlan(song: WantedSong): SearchPlan | null {
+  if (!song.albumKey) return null
+  const query = [song.artists[0], song.title].filter(Boolean).join(' ')
+  return {
+    display: { title: song.title, year: null, imageUrl: null },
+    mediaKind: 'music',
+    target: {
+      kind: 'music',
+      subject: {
+        titles: writtenVariants([song.title]),
+        creators: writtenVariants(song.artists),
+        year: null,
+        imdbId: null,
+        tmdbId: null,
+      },
+    },
+    inputs: [
+      { query, searchType: 'audiosearch', categories: [3000, 3040] },
+      { query, searchType: 'audiosearch' },
+    ],
+    unreleased: false,
+    fileAs: { mediaKey: song.albumKey, songKey: song.songKey },
   }
 }
 

@@ -22,19 +22,24 @@ Feature: Synced playlists
     When they link their NetEase profile
     Then the profile is kept with its name and picture and no credentials, and its public playlists sync
 
+  @music/playlists/public-sync @api
+  Scenario: Public playlists sync straight from their platform
+    Given a member who linked their NetEase profile by link, id or nickname
+    When its playlists sync
+    Then the playlists and their songs keep NetEase's ids, and a profile that no longer exists is reported
+
   @music/playlists/request-by-synced-id @unit
   Scenario: A synced playlist song is requested and downloaded by the id it was synced with
     Given a member's synced NetEase playlist whose songs AirMeta may or may not know yet
     When the member requests the playlist, or one of its songs
     Then every song the library does not hold is requested, none skipped for not being known to AirMeta
-    And each request starts its search at once, and downloads from NetEase by the song's synced id
-    And the other music sources are asked only when NetEase cannot serve it
+    And each request starts its search at once, and is fetched through the indexers like any song request, under the AirMeta song its synced track is identified as
 
   @music/playlists/filed-when-known @unit
-  Scenario: A downloaded song is filed under its AirMeta album when AirMeta knows it
-    Given a playlist song downloaded while AirMeta answers "not known yet"
-    Then its file waits and filing is tried again at AirMeta's Retry-After
-    And once AirMeta answers, it is filed under its AirMeta album and plays from Music → Library
+  Scenario: A playlist song AirMeta does not know yet is fetched once AirMeta knows it
+    Given a playlist song requested while AirMeta answers "not known yet"
+    Then its search waits and is tried again at AirMeta's Retry-After
+    And once AirMeta answers, it is fetched through the indexers and filed under its AirMeta album
 
   @music/playlists/held @unit
   Scenario: A playlist shows which songs the library holds
@@ -71,7 +76,7 @@ Feature: Synced playlists
   @music/playlists/song-filed @unit
   Scenario: A downloaded playlist song is filed on its AirMeta album
     Given a playlist song MusicBrainz does not hold
-    When it downloads from a music source
+    When a release of it downloads, for a request or from the release search
     Then it is filed under its AirMeta album, on its disc and place, and plays from Music → Library
 
   @music/playlists/identity-stable @unit
@@ -85,6 +90,4 @@ Feature: Synced playlists
     Given a synced public playlist with a NetEase track identified as an AirMeta song
     When the member requests the song, or the playlist it is on
     Then the request retains the original track and uses the same approval, quota and deduplication as a song request
-    And the original ID can be used by the NetEase source when AirMeta's reverse lookup is unavailable
-    And another source in priority order can fulfil the request using its confirmed ID for that song
     And a local download still uses the original NetEase ID
