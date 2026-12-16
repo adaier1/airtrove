@@ -35,7 +35,7 @@ import type { RequestRecord } from '../ports'
 import type { Deps } from './deps'
 import { type Found, type FulfilmentOutcome, type FulfilmentRun, kindOfRequest, type RequestView } from './kinds'
 import { notifyRequest, notifyRequestCompleted, notifyRequestEpisode } from './notifications'
-import { type RequestActor, RequestStateConflictError } from './requests'
+import { describeRequest, type RequestActor, RequestStateConflictError } from './requests'
 
 export type { FulfilmentOutcome } from './kinds'
 
@@ -107,7 +107,9 @@ export async function fulfilRequest(
   requestId: string,
   now = Date.now(),
 ): Promise<FulfilmentOutcome> {
-  const request = await deps.requestsRepo.get(requestId)
+  const found = await deps.requestsRepo.get(requestId)
+  const undescribed = found?.asked && !found.itemId && (found.status === 'pending' || found.status === 'approved')
+  const request = undescribed ? await describeRequest(deps, found, now) : found
   if (!request || (request.status !== 'approved' && request.status !== 'completed')) return { kind: 'skipped' }
   let run: FulfilmentRun | undefined
   try {
@@ -238,6 +240,7 @@ export async function retryUnmatchedDownload(
 export async function reopenRequestOfRemovedFile(deps: Deps, removed: { itemId: string }): Promise<void> {
   const now = Date.now()
   for (const request of await deps.requestsRepo.completedForItem(removed.itemId)) {
+    if (!request.itemId) continue
     const kind = kindOfRequest(deps.mediaKinds.request, request)
     const [held] = await deps.libraryCatalog.holdsItems([request.itemId])
     const also = kind.alsoCompletedBy(request)
@@ -335,6 +338,7 @@ async function createView(deps: Deps, request: RequestRecord, now: number): Prom
       const songId = source && airMetaIdOf(source.mediaKey, 'song')
       const catalogItem = songId ? await deps.libraryCatalog.find(songItemKey(songId)) : null
       const itemId = catalogItem ?? request.itemId
+      if (!itemId) return false
       const [held] = await deps.libraryCatalog.holdsItems([itemId])
       const also = kind.alsoCompletedBy(request)
       if (!held && !(also.length > 0 && (await deps.libraryCatalog.holds(also)).some(Boolean))) return false
