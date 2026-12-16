@@ -181,12 +181,14 @@ export interface MusicIdMatch {
 }
 
 export interface MusicIdMap {
+  get(query: MusicIdQuery): Promise<MusicIdMatch | null>
   match(queries: MusicIdQuery[], options?: MetadataReadOptions): Promise<(MusicIdMatch | null | undefined)[]>
 }
 
 export interface RecordingPlatformTracks {
   [platform: string]: {
-    state: 'checked' | 'unavailable'
+    state: 'checked' | 'unavailable' | 'pending'
+    retryAfterSeconds?: number
     trackIds: string[]
     editions?: Record<string, { releaseGroupMbid: string | null; releaseMbid: string | null }>
   }

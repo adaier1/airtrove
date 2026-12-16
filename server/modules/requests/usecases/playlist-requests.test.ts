@@ -3,7 +3,7 @@ import type { SongRecord } from '@server/modules/library'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { RequestAlreadyOpenError, RequestQuotaExceededError } from '../errors'
 import type { Deps } from './deps'
-import { requestPlaylist, SONGS_REQUESTED_PER_CALL } from './playlist-requests'
+import { requestPlaylist } from './playlist-requests'
 import { createRequest } from './requests'
 
 vi.mock('./requests', async (actual) => ({
@@ -38,7 +38,6 @@ function song(n: number, overrides: Partial<SongRecord> = {}): SongRecord {
 }
 
 function fixture(songs: SongRecord[], asked: string[] = [], ownerUserId = member.userId) {
-  const setFulfilment = vi.fn(async () => undefined)
   const deps = {
     playlistsRepo: {
       get: vi.fn(async () => ({ id: 'list-1', ownerUserId })),
@@ -48,17 +47,16 @@ function fixture(songs: SongRecord[], asked: string[] = [], ownerUserId = member
       listForRequester: vi.fn(async (_userId: string, keys: string[]) =>
         asked.filter((key) => keys.includes(key)).map((mediaKey) => ({ mediaKey })),
       ),
-      setFulfilment,
     },
   } as unknown as Deps
-  return { deps, setFulfilment }
+  return { deps }
 }
 
-describe('requesting a playlist [spec: music/playlists/request-missing]', () => {
+describe('requesting a playlist [spec: music/playlists/request-by-synced-id]', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('requests each identified song the library lacks once, keeping its track, and leaves the others', async () => {
-    const { deps, setFulfilment } = fixture(
+  it('requests each missing track once, including tracks AirMeta has yet to identify', async () => {
+    const { deps } = fixture(
       [
         song(1),
         song(1, { id: 'track-1-again' }),
@@ -70,12 +68,12 @@ describe('requesting a playlist [spec: music/playlists/request-missing]', () => 
       ['airmeta:song:mb-4'],
     )
 
-    await expect(requestPlaylist(deps, member, 'list-1')).resolves.toEqual({ requested: 2, remaining: 0 })
+    await expect(requestPlaylist(deps, member, 'list-1')).resolves.toEqual({ requested: 3, remaining: 0 })
     expect(vi.mocked(createRequest).mock.calls.map(([, actor, input]) => [actor, input])).toEqual([
       [member, { mediaKey: 'airmeta:song:mb-1', albumKey: 'airmeta:album:mb-1', sourceTrackId: 'track-1' }],
+      [member, { mediaKey: 'netease:track:3', sourceTrackId: 'track-3' }],
       [member, { mediaKey: 'airmeta:song:mb-5', albumKey: 'airmeta:album:mb-5', sourceTrackId: 'track-5' }],
     ])
-    expect(setFulfilment).toHaveBeenCalledTimes(2)
   })
 
   it('requests every missing song as the member, whether or not MusicBrainz holds it', async () => {
@@ -92,13 +90,13 @@ describe('requesting a playlist [spec: music/playlists/request-missing]', () => 
       composed(10),
       song(2),
       { ...composed(11), held: true },
-      ...Array.from({ length: SONGS_REQUESTED_PER_CALL }, (_, index) => composed(20 + index)),
+      ...Array.from({ length: 54 }, (_, index) => composed(20 + index)),
     ]
     const { deps } = fixture(many)
 
     await expect(requestPlaylist(deps, member, 'list-1')).resolves.toEqual({
-      requested: SONGS_REQUESTED_PER_CALL,
-      remaining: 2,
+      requested: 56,
+      remaining: 0,
     })
     const asked = vi.mocked(createRequest).mock.calls.map(([, actor, input]) => [actor, input.mediaKey])
     expect(asked.slice(0, 2)).toEqual([
@@ -110,14 +108,18 @@ describe('requesting a playlist [spec: music/playlists/request-missing]', () => 
     expect(asked.map(([, key]) => key)).not.toContain('airmeta:song:am-01a27b53-b461-7caa-a89c-000000000011')
   })
 
-  it('makes at most a call’s worth of requests and says how many are left', async () => {
-    const many = Array.from({ length: SONGS_REQUESTED_PER_CALL + 3 }, (_, index) => song(index + 1))
+  it('passes all 54 songs of a requested playlist to request creation without waiting for another run', async () => {
+    const many = Array.from({ length: 54 }, (_, index) => song(index + 1))
     const { deps } = fixture(many)
 
     await expect(requestPlaylist(deps, member, 'list-1')).resolves.toEqual({
-      requested: SONGS_REQUESTED_PER_CALL,
-      remaining: 3,
+      requested: 54,
+      remaining: 0,
     })
+    expect(createRequest).toHaveBeenCalledTimes(54)
+    expect(vi.mocked(createRequest).mock.calls.map(([, , input]) => input.sourceTrackId)).toEqual(
+      many.map(({ id }) => id),
+    )
   })
 
   it('stops at the weekly quota, and refuses with it when nothing could be requested', async () => {
