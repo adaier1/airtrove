@@ -22,6 +22,7 @@ export const MUSIC_AVAILABILITY_TTL_MS = 6 * 60 * 60 * 1000
 const MUSIC_AVAILABILITY_CHECK_PAGE_SIZE = 500
 const SIGN_IN_LOST = 'The sign-in no longer works. Sign in to the account again.'
 const MEMBERSHIP_EXPIRED = 'The music source membership has expired. Renew it to fetch member tracks.'
+const SONGS_REFUSED = 'The music service refused the last song request. '
 const ACCOUNT_REFUSALS: Record<string, string> = {
   membership:
     'The account has no membership, so the service refuses its paid songs at every quality. Other sources fetch them.',
@@ -82,6 +83,9 @@ export async function checkMusicSourceHealth(deps: Deps, env: Env, id: string): 
       if (await opened.session.membershipExpired?.()) {
         status = 'error'
         message = MEMBERSHIP_EXPIRED
+      } else if (source.healthMessage?.startsWith(SONGS_REFUSED)) {
+        status = 'error'
+        message = source.healthMessage
       } else if (isAccountRefusal(source.healthMessage)) {
         message = source.healthMessage
       }
@@ -144,35 +148,45 @@ export async function openPublicMusicSession(
 export async function recordMusicSourceAnswer(
   deps: Deps,
   source: MusicSourceRecord,
-  availability: Pick<MusicTrackAvailabilityResult, 'reason' | 'providerDetails'>,
+  availability: Pick<MusicTrackAvailabilityResult, 'status' | 'reason' | 'providerDetails'>,
+  message: string | null = null,
 ): Promise<void> {
-  if (availability.reason === 'authentication_required') {
-    await markSignInLost(deps, source)
-  } else if (availability.providerDetails.membershipExpired === true && source.healthMessage !== MEMBERSHIP_EXPIRED) {
-    const now = Date.now()
-    await deps.musicSourcesRepo.update(
-      source.id,
-      { status: 'error', healthMessage: MEMBERSHIP_EXPIRED, healthCheckedAt: now },
-      now,
-    )
-  } else {
-    await noteAccountRefusal(deps, source, source.healthMessage, availability)
-  }
+  if (availability.reason === 'authentication_required') return markSignInLost(deps, source)
+  const health = healthAfterAnswer(source, availability, message)
+  if (!health || (Object.keys(health) as (keyof typeof health)[]).every((key) => health[key] === source[key])) return
+  const now = Date.now()
+  await deps.musicSourcesRepo.update(source.id, { ...health, healthCheckedAt: now }, now)
+  Object.assign(source, health)
 }
 
-async function noteAccountRefusal(
-  deps: Deps,
+function healthAfterAnswer(
   source: MusicSourceRecord,
-  current: string | null,
-  availability: Pick<MusicTrackAvailabilityResult, 'providerDetails'>,
-): Promise<string | null> {
+  availability: Pick<MusicTrackAvailabilityResult, 'status' | 'reason' | 'providerDetails'>,
+  message: string | null,
+): Partial<Pick<MusicSourceRecord, 'status' | 'healthMessage'>> | null {
+  if (availability.providerDetails.membershipExpired === true) {
+    return { status: 'error', healthMessage: MEMBERSHIP_EXPIRED }
+  }
+  if (availability.reason === 'risk_control') {
+    return { status: 'error', healthMessage: `${SONGS_REFUSED}${message ?? ''}`.trim() }
+  }
   const kind = availability.providerDetails.accountRefusal
   const refusal = typeof kind === 'string' ? ACCOUNT_REFUSALS[kind] : undefined
-  if (!refusal || current === refusal || current === ACCOUNT_REFUSALS.region) return current
-  if (kind === 'membership' && current === MEMBERSHIP_EXPIRED) return current
-  const now = Date.now()
-  await deps.musicSourcesRepo.update(source.id, { healthMessage: refusal, healthCheckedAt: now }, now)
-  return refusal
+  if (refusal) {
+    const kept =
+      source.healthMessage === ACCOUNT_REFUSALS.region ||
+      (kind === 'membership' && source.healthMessage === MEMBERSHIP_EXPIRED)
+    return kept ? null : { healthMessage: refusal }
+  }
+  if (availability.status === 'available' && source.healthMessage?.startsWith(SONGS_REFUSED)) {
+    return { status: 'connected', healthMessage: null }
+  }
+  return null
+}
+
+function widestRefusalFirst(answers: Iterable<MusicTrackAvailabilityResult>): MusicTrackAvailabilityResult[] {
+  const region = (answer: MusicTrackAvailabilityResult) => Number(answer.providerDetails.accountRefusal === 'region')
+  return [...answers].sort((a, b) => region(b) - region(a))
 }
 
 function isAccountRefusal(message: string | null): message is string {
@@ -185,8 +199,6 @@ export async function refreshMusicSourceAvailability(deps: Deps, env: Env, platf
   const { source, session } = open
   const staleBefore = Date.now() - MUSIC_AVAILABILITY_TTL_MS
   let checkedTracks = 0
-  let membershipReported = source.healthMessage === MEMBERSHIP_EXPIRED
-  let healthMessage = source.healthMessage
   let after: string | null = null
   while (true) {
     const listed = await deps.listedSongsRepo.listListed(source.platform, after, MUSIC_AVAILABILITY_CHECK_PAGE_SIZE)
@@ -216,19 +228,11 @@ export async function refreshMusicSourceAvailability(deps: Deps, env: Env, platf
       }),
     )
     checkedTracks += result.results.size
-    if (!membershipReported) {
-      const expired = [...result.results.values()].find((answer) => answer.providerDetails.membershipExpired === true)
-      if (expired) {
-        await recordMusicSourceAnswer(deps, source, expired)
-        membershipReported = true
-      }
-    }
-    for (const kind of ['region', 'membership']) {
-      const refused = [...result.results.values()].find((answer) => answer.providerDetails.accountRefusal === kind)
-      if (refused) healthMessage = await noteAccountRefusal(deps, source, healthMessage, refused)
-    }
+    for (const answer of widestRefusalFirst(result.results.values()))
+      await recordMusicSourceAnswer(deps, source, answer)
     if (result.interrupted) {
-      if (result.interrupted.reason === 'authentication_required') await markSignInLost(deps, source)
+      const { reason, message } = result.interrupted
+      await recordMusicSourceAnswer(deps, source, { status: 'unknown', reason, providerDetails: {} }, message)
       console.warn(
         JSON.stringify({
           event: 'music_source.availability.interrupted',
