@@ -50,7 +50,9 @@ export async function moveSongAvailability(
 }
 
 export async function listMusicSources(deps: Deps): Promise<MusicSourceSummary[]> {
-  return (await deps.musicSourcesRepo.list()).map(toMusicSourceSummary)
+  return (await deps.musicSourcesRepo.list())
+    .filter((source) => deps.musicPlatforms.has(source.platform))
+    .map(toMusicSourceSummary)
 }
 
 export async function getMusicSource(deps: Deps, id: string): Promise<MusicSourceSummary> {
