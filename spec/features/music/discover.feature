@@ -90,3 +90,17 @@ Feature: Discovering music
     Then existing and newly filed entries use the same unprefixed AirMeta ids
     And old links still open them, with their files, requests, favorites and playlist positions intact
     And a MusicBrainz id remains available to players as a provider id only
+
+  @music/discover/external-ids @api
+  Scenario: Music details group artist, recording and release group ids by source
+    Given AirMeta knows an album, its editions, tracks and artists
+    When a member opens them or a song with no MusicBrainz match
+    Then each MusicBrainz artist, recording or release group id appears in the external ids of the entry it identifies, alongside other known sources
+    And the entry keeps its AirMeta address and has no separate MusicBrainz artist, recording or release group field
+
+  @music/discover/musicbrainz-links @web
+  Scenario: Albums and songs link to the matching MusicBrainz entry
+    Given a song or album with external ids
+    When a member opens its page
+    Then the MusicBrainz link opens its recording or release group
+    And the link is hidden if no id matches both source and type
