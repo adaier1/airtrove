@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { DownloadUploadPartGrant } from '@shared/types/storage'
 import { z } from 'zod'
 import type { StorageConfig, StorageFolder, StorageGateway, StoredFile } from '../ports'
@@ -177,6 +178,45 @@ class AliyunDriveApi {
     )
     return payload.part_info_list
   }
+
+  async complete(ref: UploadRef): Promise<string | null> {
+    const completed = z.object({ file_id: z.string(), name: z.string(), content_hash: z.string().nullish() }).parse(
+      await this.call('/adrive/v1.0/openFile/complete', {
+        drive_id: ref.driveId,
+        file_id: ref.fileId,
+        upload_id: ref.uploadId,
+      }),
+    )
+    await this.replaceSiblings(ref, completed.name)
+    return completed.content_hash ?? null
+  }
+
+  async replaceSiblings(ref: Omit<UploadRef, 'uploadId'>, name: string): Promise<void> {
+    let marker: string | null = null
+    do {
+      const result = await this.list(ref.parentId, marker)
+      for (const sibling of result.items) {
+        if (sibling.type === 'file' && sibling.name === name && sibling.file_id !== ref.fileId) {
+          await this.call('/adrive/v1.0/openFile/recyclebin/trash', {
+            drive_id: ref.driveId,
+            file_id: sibling.file_id,
+          })
+        }
+      }
+      if (result.next && result.next === marker)
+        throw new AliyunDriveStorageError('Aliyun Drive returned a repeated page marker.')
+      marker = result.next
+    } while (marker)
+  }
+
+  async tokenSeed(): Promise<string | null> {
+    const session = this.config.session
+    return session ? rapidUploadSeed(await session.accessToken()) : null
+  }
+}
+
+function rapidUploadSeed(accessToken: string): string {
+  return createHash('md5').update(accessToken).digest('hex').slice(0, 16)
 }
 
 export function createAliyunDriveStorageGateway(
@@ -193,6 +233,8 @@ export function createAliyunDriveStorageGateway(
 
   return {
     uploadMode: 'sequential',
+
+    rapidUploadSeed,
 
     async probe(config) {
       await api(config).drive()
@@ -215,6 +257,10 @@ export function createAliyunDriveStorageGateway(
       const partSizeBytes = Math.max(MIN_PART_BYTES, input.partSizeBytes, Math.ceil(input.totalBytes / MAX_PARTS))
       const partCount = Math.max(1, Math.ceil(input.totalBytes / partSizeBytes))
       const driveId = await drive.drive()
+      const proven =
+        input.contentHash && input.totalBytes > 0 && input.contentHash.seed === (await drive.tokenSeed())
+          ? input.contentHash
+          : null
       // [spec: storages/rearchive-replaces-file]
       const created = createdFile.parse(
         await drive.call('/adrive/v1.0/openFile/create', {
@@ -225,8 +271,24 @@ export function createAliyunDriveStorageGateway(
           check_name_mode: 'ignore',
           size: input.totalBytes,
           part_info_list: Array.from({ length: partCount }, (_, index) => ({ part_number: index + 1 })),
+          // [spec: storages/aliyundrive-rapid-upload]
+          ...(proven
+            ? {
+                content_hash_name: 'sha1',
+                content_hash: proven.sha1,
+                proof_code: proven.proof,
+                proof_version: 'v1',
+              }
+            : {}),
         }),
       )
+      if (proven && created.rapid_upload) {
+        const ref: UploadRef = { driveId, fileId: created.file_id, uploadId: created.upload_id ?? '', parentId }
+        let resultEtag: string | null = proven.sha1
+        if (created.upload_id) resultEtag = (await drive.complete(ref)) ?? proven.sha1
+        else await drive.replaceSiblings(ref, name)
+        return { providerUploadId: JSON.stringify(ref), partSizeBytes, partCount, instant: true, resultEtag }
+      }
       if (!created.upload_id) throw new AliyunDriveStorageError('Aliyun Drive did not open an upload for the file.')
       const ref: UploadRef = { driveId, fileId: created.file_id, uploadId: created.upload_id, parentId }
       return {
@@ -251,31 +313,7 @@ export function createAliyunDriveStorageGateway(
     },
 
     async completeMultipartUpload(config, input) {
-      const ref = parseRef(input.providerUploadId)
-      const drive = api(config)
-      const completed = z.object({ file_id: z.string(), name: z.string(), content_hash: z.string().nullish() }).parse(
-        await drive.call('/adrive/v1.0/openFile/complete', {
-          drive_id: ref.driveId,
-          file_id: ref.fileId,
-          upload_id: ref.uploadId,
-        }),
-      )
-      let marker: string | null = null
-      do {
-        const result = await drive.list(ref.parentId, marker)
-        for (const sibling of result.items) {
-          if (sibling.type === 'file' && sibling.name === completed.name && sibling.file_id !== ref.fileId) {
-            await drive.call('/adrive/v1.0/openFile/recyclebin/trash', {
-              drive_id: ref.driveId,
-              file_id: sibling.file_id,
-            })
-          }
-        }
-        if (result.next && result.next === marker)
-          throw new AliyunDriveStorageError('Aliyun Drive returned a repeated page marker.')
-        marker = result.next
-      } while (marker)
-      return { etag: completed.content_hash ?? null }
+      return { etag: await api(config).complete(parseRef(input.providerUploadId)) }
     },
 
     async abortMultipartUpload(config, input) {
