@@ -15,6 +15,13 @@ vi.mock('@server/modules/storage', async (importOriginal) => {
 
 import { instantTransferFromDigest, resolveStorageConfig } from '@server/modules/storage'
 
+vi.mock('./archive', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./archive')>()
+  return { ...actual, planArchive: vi.fn(actual.planArchive) }
+})
+
+import { planArchive } from './archive'
+
 const RELEASE: IndexerSearchItem = {
   id: 'airindex-share-1',
   downloadTarget: null,
@@ -102,6 +109,9 @@ function memoryRepo(): { repo: ShareTransfersRepo; records(): ShareTransferRecor
       },
       async findById(id) {
         return rows.get(id) ?? null
+      },
+      async listForRequest(requestId) {
+        return [...rows.values()].filter((record) => record.requestId === requestId)
       },
       async findForRelease(requestId, releaseId, storageId) {
         return (
@@ -204,6 +214,24 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
     )
   })
 
+  it('records a failed share that no longer lists a file it planned', async () => {
+    const memory = memoryRepo()
+    const listShareFiles = vi.fn(async () => [FILE])
+    const published: ArchivedFile[] = []
+    const deps = makeDeps({ repo: memory.repo, listShareFiles, published })
+    const planned = vi.mocked(planArchive)
+    const original = planned.getMockImplementation()
+    planned.mockImplementationOnce((files, work, directories) => {
+      const plan = original?.(files, work, directories) ?? { placements: [], leftOut: [] }
+      return { ...plan, placements: plan.placements.map((placement) => ({ ...placement, sourcePath: 'gone.mkv' })) }
+    })
+
+    await expect(instantTransferShare(deps, 'secret', input)).rejects.toThrow(
+      'The share no longer lists a file it was to transfer.',
+    )
+    expect(memory.records()[0]).toMatchObject({ status: 'failed', error: 'file-missing' })
+  })
+
   it('reuses the share by digest on the target and files it once', async () => {
     const memory = memoryRepo()
     const listShareFiles = vi.fn(async () => [FILE])
@@ -239,7 +267,7 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
     expect(published).toHaveLength(0)
     expect(memory.records()[0]).toMatchObject({
       status: 'failed',
-      error: 'The target drive does not hold this content.',
+      error: 'not-on-target',
     })
   })
 
@@ -293,7 +321,7 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
     const deps = makeDeps({ repo: memory.repo, listShareFiles, published })
 
     await expect(instantTransferShare(deps, 'secret', input)).rejects.toThrow('The share could not be read.')
-    expect(memory.records()[0]).toMatchObject({ status: 'failed', error: 'The share could not be read.' })
+    expect(memory.records()[0]).toMatchObject({ status: 'failed', error: 'share-unreadable' })
     expect(published).toHaveLength(0)
   })
 
@@ -312,7 +340,7 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
       shareUrl: input.release.downloadUrl ?? '',
       passcode: input.release.passcode ?? null,
       status: 'failed',
-      error: 'previous miss',
+      error: 'not-on-target',
       progress: {},
       filedAt: null,
       createdAt: now,
@@ -338,7 +366,7 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
     await expect(instantTransferShare(deps, 'secret', input)).rejects.toThrow('No files in this share match')
     expect(memory.records()[0]).toMatchObject({
       status: 'failed',
-      error: 'No files in this share match the requested work.',
+      error: 'no-matching-files',
     })
     expect(published).toHaveLength(0)
   })
@@ -400,7 +428,7 @@ describe('instantTransferShare [spec: requests/cross-disk-instant]', () => {
       shareUrl: input.release.downloadUrl ?? '',
       passcode: input.release.passcode ?? null,
       status: 'failed',
-      error: 'The target drive does not hold this content.',
+      error: 'not-on-target',
       progress: { [PART_PATH]: { phase: 'verified', id: 'etag-1' } },
       filedAt: null,
       createdAt: now,

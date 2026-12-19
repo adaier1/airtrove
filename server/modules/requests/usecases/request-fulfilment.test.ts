@@ -2180,7 +2180,7 @@ describe('a film request with a cross-disk share', () => {
     })
     await put(requestRecord({ status: 'approved' }))
 
-    expect(await fulfilRequest(deps, env, 'request-1')).toEqual({ kind: 'waiting', message: 'no-release' })
+    expect(await fulfilRequest(deps, env, 'request-1')).toEqual({ kind: 'waiting', message: 'share-incomplete' })
     expect(startStreamingDownload).not.toHaveBeenCalled()
   })
 })
@@ -2268,7 +2268,13 @@ describe('a season request with shares', () => {
         ],
       },
     })
-    Object.assign(deps.storageGateways ?? {}, { quark: { createShareDownloadRequest: vi.fn() } })
+    Object.assign(deps.storageGateways ?? {}, {
+      quark: { listShareFiles: vi.fn(), createShareDownloadRequest: vi.fn() },
+    })
+    vi.mocked(deps.storagesRepo?.listEnabled ?? vi.fn()).mockResolvedValue([
+      SHARE_STORAGE,
+      { ...SHARE_STORAGE, id: 'quark-storage', kind: 'quark' },
+    ] as never)
     vi.mocked(deps.mediaProvider.season).mockResolvedValue(endedSeason(3) as never)
     await put(requestRecord({ mediaKey: SEVERANCE, seasonNumber: 3 }))
 
