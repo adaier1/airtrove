@@ -6,8 +6,10 @@ import {
   IndexerNotConfiguredError,
   instantTransferShare,
   probeEnabledIndexers,
+  ShareDownloadUnavailableError,
   ShareTransferError,
   ShareTransferPartialError,
+  startShareDownload,
   startStreamingDownload,
   transferShareRelease,
 } from '@server/modules/acquisition'
@@ -18,6 +20,7 @@ import { listIndexerActivity } from '@server/modules/acquisition/usecases/indexe
 import { createMemoryUserSettings } from '@server/modules/identity/testing'
 import { albumKey, bookKey, episodeKey, PROVIDERS } from '@server/modules/library'
 import { createMemoryLibraryCatalog } from '@server/modules/library/testing'
+import type { StorageGateway } from '@server/modules/storage'
 import { bookWork } from '@server/test-support/composed-books'
 import { memoryItemCards } from '@server/test-support/item-cards'
 import { testMediaKinds } from '@server/test-support/media-kinds'
@@ -63,6 +66,11 @@ vi.mock('@server/modules/acquisition/usecases/download-streams', async (original
 vi.mock('@server/modules/acquisition/usecases/share-transfer', async (original) => ({
   ...(await original<typeof import('@server/modules/acquisition/usecases/share-transfer')>()),
   transferShareRelease: vi.fn(),
+}))
+
+vi.mock('@server/modules/acquisition/usecases/share-download', async (original) => ({
+  ...(await original<typeof import('@server/modules/acquisition/usecases/share-download')>()),
+  startShareDownload: vi.fn(),
 }))
 
 vi.mock('@server/modules/acquisition/usecases/instant-share-transfer', async (original) => ({
@@ -403,6 +411,7 @@ beforeEach(() => {
   vi.setSystemTime(NOW)
   vi.mocked(startStreamingDownload).mockReset()
   vi.mocked(transferShareRelease).mockReset()
+  vi.mocked(startShareDownload).mockReset()
   vi.mocked(instantTransferShare).mockReset()
   vi.mocked(fulfilSongRequest).mockClear()
   vi.mocked(fulfilAlbumSongBySong).mockClear()
@@ -1984,6 +1993,93 @@ describe('a film request with a same-disk share', () => {
 
     await completeRequestOfTransferredFile(deps, { downloadId: 'transfer-1' })
     expect(await record('request-1')).toMatchObject({ status: 'completed' })
+  })
+})
+
+describe('a film request with a readable share', () => {
+  const readableGatewayDeps = (
+    options: { releases?: Record<string, IndexerSearchItem[]>; shares?: Record<string, IndexerSearchItem[]> } = {},
+  ) => {
+    const fixture = shareCapableDeps(options)
+    const gateway = (fixture.deps.storageGateways?.s3 ?? {}) as StorageGateway
+    Object.assign(gateway, { createShareDownloadRequest: vi.fn() })
+    delete gateway.transferShare
+    return fixture
+  }
+
+  it('downloads the share when the drive can read but not transfer it [spec: requests/share-downloads]', async () => {
+    vi.mocked(startShareDownload).mockResolvedValue({ id: 'download-1' } as never)
+    const { deps, put } = readableGatewayDeps({
+      shares: { 'The Zone of Interest 2023': [shareRelease('The.Zone.of.Interest.2023.1080p.WEB-DL')] },
+    })
+    await put(requestRecord({ status: 'approved' }))
+
+    expect(await fulfilRequest(deps, env, 'request-1')).toEqual({ kind: 'started', downloadIds: ['download-1'] })
+    expect(startShareDownload).toHaveBeenCalledTimes(1)
+    expect(startShareDownload).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        requestId: 'request-1',
+        release: expect.objectContaining({ protocol: 'cloudshare', title: 'The.Zone.of.Interest.2023.1080p.WEB-DL' }),
+      }),
+    )
+    expect(transferShareRelease).not.toHaveBeenCalled()
+    expect(startStreamingDownload).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the next ordinary candidate when the share cannot be read [spec: requests/share-downloads]', async () => {
+    vi.mocked(startShareDownload).mockRejectedValue(new ShareDownloadUnavailableError('dead share'))
+    const { deps, put } = readableGatewayDeps({
+      releases: { 'The Zone of Interest 2023': [release('The.Zone.of.Interest.2023.1080p.WEB-DL')] },
+      shares: { 'The Zone of Interest 2023': [shareRelease('The.Zone.of.Interest.2023.2160p.WEB-DL.DV.HDR.H.265')] },
+    })
+    await put(requestRecord({ status: 'approved' }))
+
+    expect(await fulfilRequest(deps, env, 'request-1')).toEqual({ kind: 'started', downloadIds: ['download-1'] })
+    expect(startShareDownload).toHaveBeenCalledTimes(1)
+    expect(startStreamingDownload).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits when the drive can neither read nor transfer the share [spec: requests/share-downloads]', async () => {
+    const { deps, put, record } = shareCapableDeps({
+      shares: { 'The Zone of Interest 2023': [shareRelease('The.Zone.of.Interest.2023.1080p.WEB-DL')] },
+    })
+    delete deps.storageGateways?.s3?.transferShare
+    await put(requestRecord({ status: 'approved' }))
+
+    await fulfilRequest(deps, env, 'request-1')
+    expect(startShareDownload).not.toHaveBeenCalled()
+    expect(startStreamingDownload).not.toHaveBeenCalled()
+    expect(await record('request-1')).toMatchObject({ fulfilment: 'waiting', fulfilmentMessage: 'no-release' })
+  })
+
+  it('does not re-dispatch a movie share whose source was refused [spec: requests/share-downloads]', async () => {
+    vi.mocked(startShareDownload).mockResolvedValue({ id: 'download-1' } as never)
+    const share = shareRelease('The.Zone.of.Interest.2023.1080p.WEB-DL')
+    const { deps, put, downloads } = readableGatewayDeps({
+      releases: { 'The Zone of Interest 2023': [release('The.Zone.of.Interest.2023.2160p.WEB-DL.DV.HDR.H.265')] },
+      shares: { 'The Zone of Interest 2023': [share] },
+    })
+    await put(requestRecord({ status: 'approved', download: { id: 'failed', status: 'failed' } }))
+    Object.assign(downloads[0]!, {
+      error: 'download: http source returned 409 Conflict: The share could not be read.',
+      infoHash: null,
+      resourceRef: `http-release:${share.id}`,
+      spec: {
+        ...downloads[0]!.spec,
+        sourceType: 'http',
+        shareSource: { file: { id: 'file-1', path: 'p', sizeBytes: 1 } },
+      },
+    })
+
+    const result = await fulfilRequest(deps, env, 'request-1')
+    expect(result).toMatchObject({ kind: 'started' })
+    expect(startShareDownload).not.toHaveBeenCalled()
+    expect(startStreamingDownload).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(startStreamingDownload).mock.lastCall?.[4]).toMatchObject({
+      magnet: expect.stringContaining('magnet:'),
+    })
   })
 })
 

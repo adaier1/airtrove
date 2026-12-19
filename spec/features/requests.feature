@@ -266,6 +266,20 @@ Feature: Requests
     And on an instance whose storage cannot transfer a share, a request that finds only shares waits as it does when nothing acceptable was found
     And a share's extraction code never appears in a response or a log
 
+  @requests/share-downloads @unit
+  Scenario: A share a drive can read but not transfer is downloaded by the node
+    Given a film request with a share on a drive that can read the file but not transfer it
+    When it is searched
+    Then the node downloads the matching file from the share and files it into the library
+    And a share on a drive that can neither read nor transfer is left out, so a request that finds only such shares waits as it does when nothing acceptable was found
+    And the share's extraction code never reaches the node or appears in a log
+
+  @requests/share-multipart @unit
+  Scenario: A share that splits a film into volumes is downloaded whole
+    Given a film request with a share that splits the film into several volumes on a drive that can read but not transfer them
+    When it is searched
+    Then the node downloads every volume through one task and files the whole film into the library
+
   @requests/cross-disk-instant @unit
   Scenario: A share on another drive is reused by its digest before a download
     Given a film request whose rules accept 4K and 1080p releases, on an instance whose target storage is a different provider than the shares
