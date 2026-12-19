@@ -8,11 +8,19 @@ import {
   requireMergePatch,
   setPageLinks,
 } from '@server/kernel/http'
-import type { StorageChoice, StorageSummary } from '@shared/types/storage'
+import {
+  DEVICE_DRIVES,
+  FOLDER_STORAGE_KINDS,
+  isCookieCloudPrimaryDrive,
+  isDeviceDrive,
+  STORAGE_KINDS,
+  type StorageChoice,
+  type StorageSummary,
+} from '@shared/types/storage'
 import { type Context, Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { z } from 'zod'
-import { type StorageFolder, ZpanOAuthError } from '../ports'
+import { CookieCloudError, type StorageFolder, ZpanOAuthError } from '../ports'
 import {
   AliyunDriveAuthorizationError,
   completeAliyunDriveAuthorization,
@@ -20,6 +28,8 @@ import {
   startAliyunDriveAuthorization,
   startAliyunDriveScan,
 } from '../usecases/aliyundrive-authorization'
+import { deleteCookieCloud, getCookieCloudSummary, syncCookieCloud } from '../usecases/cookie-cloud'
+import { beginDriveSignIn, checkDriveSignIn, importDriveTokens } from '../usecases/drive-authorization'
 import {
   completeGoogleDriveAuthorization,
   GoogleDriveAuthorizationError,
@@ -101,12 +111,35 @@ const credentialsSchema = z
     accessKeyId: z.string().trim().min(1).max(256).optional(),
     secretAccessKey: z.string().trim().min(1).max(512).optional(),
     sessionToken: z.string().trim().max(4096).optional(),
+    personalAccessToken: z
+      .string()
+      .trim()
+      .min(1)
+      .max(4096)
+      .regex(/^[^\r\n]*$/u)
+      .optional(),
     authorization: z.string().trim().min(1).max(8192).optional(),
+    cookieCloud: z.boolean().optional(),
     clientId: z.string().trim().min(1).max(512).optional(),
     clientSecret: z.string().trim().max(512).optional(),
     refreshToken: z.string().trim().min(1).max(4096).optional(),
     tenantId: z.string().trim().max(256).optional(),
     tokenEndpoint: z.string().trim().url().optional(),
+  })
+  .strict()
+
+function hasDriveGrant(kind: string, credentials: z.infer<typeof credentialsSchema>) {
+  if (isCookieCloudPrimaryDrive(kind) && credentials.cookieCloud) return true
+  if (kind === 'pikpak') return Boolean(credentials.personalAccessToken)
+  if (kind === '123pan') return Boolean(credentials.clientId && credentials.clientSecret)
+  return isDeviceDrive(kind) && Boolean(credentials.authorization)
+}
+
+const cookieCloudInputSchema = z
+  .object({
+    endpoint: z.string().trim().min(1).max(512).optional(),
+    uuid: z.string().trim().min(1).max(128).optional(),
+    password: z.string().trim().min(1).max(512).optional(),
   })
   .strict()
 
@@ -139,7 +172,7 @@ const storageRoutingSchema = z
 const folderListingSchema = z
   .object({
     storageId: z.string().uuid().optional(),
-    kind: z.enum(['zpan', 'google_drive', 'onedrive', 'aliyundrive']),
+    kind: z.enum(FOLDER_STORAGE_KINDS),
     endpoint: z.string().trim().url().optional(),
     bucket: z.string().trim().max(255).optional(),
     parent: z.string().trim().max(4096).default(''),
@@ -158,7 +191,7 @@ const folderListingSchema = z
 
 const testStorageSchema = z
   .object({
-    kind: z.enum(['s3', 'zpan', 'google_drive', 'onedrive', 'aliyundrive']),
+    kind: z.enum(STORAGE_KINDS),
     endpoint: z.string().trim().url().optional(),
     bucket: z.string().trim().max(255).optional(),
     credentials: credentialsSchema,
@@ -242,13 +275,15 @@ const testStorageSchema = z
           message: 'Aliyun Drive storage requires the authorization from authorizing Airtrove in Aliyun Drive.',
         })
       }
+    } else if (!hasDriveGrant(value.kind, value.credentials)) {
+      ctx.addIssue({ code: 'custom', path: ['credentials'], message: 'Sign in to the drive first.' })
     }
   })
 
 const createStorageSchema = z
   .object({
     name: z.string().trim().min(1).max(120),
-    kind: z.enum(['s3', 'zpan', 'google_drive', 'onedrive', 'aliyundrive']),
+    kind: z.enum(STORAGE_KINDS),
     endpoint: z.string().trim().url().optional(),
     bucket: z.string().trim().min(1).max(255).optional(),
     region: z.string().trim().min(1).max(64).default('auto'),
@@ -340,6 +375,8 @@ const createStorageSchema = z
           message: 'Aliyun Drive storage requires the authorization from authorizing Airtrove in Aliyun Drive.',
         })
       }
+    } else if (!hasDriveGrant(value.kind, value.credentials)) {
+      ctx.addIssue({ code: 'custom', path: ['credentials'], message: 'Sign in to the drive first.' })
     }
     if (value.kind !== 's3' && value.capacityBytes != null) {
       ctx.addIssue({
@@ -491,6 +528,68 @@ function registerStorageRoutes(routes: Hono<StorageEnv>) {
     return c.json({ authorizationUrl: started.authorizationUrl }, 201)
   })
 
+  routes.post('/storages/drive-authorizations', requireAdminMiddleware, async (c) => {
+    const body = await readJsonBody(c)
+    const parsed = z
+      .strictObject({
+        kind: z.enum(DEVICE_DRIVES),
+        appKey: z.string().trim().min(1).max(256).optional(),
+        clientId: z.string().trim().min(1).max(256),
+        clientSecret: z.string().trim().min(1).max(512).optional(),
+      })
+      .refine((value) => !['baidu', 'quark'].includes(value.kind) || Boolean(value.clientSecret))
+      .refine((value) => value.kind !== 'mobile' || Boolean(value.appKey && value.clientSecret))
+      .safeParse(body)
+    if (!parsed.success) return validationProblem(c, parsed.error, 'body')
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(
+      await beginDriveSignIn(c.get('deps'), credentialsSecret(c), {
+        ...parsed.data,
+        ...(parsed.data.kind === 'mobile'
+          ? { redirectUri: new URL('/admin/storages', readResourceConfig(c.env).appOrigin).href }
+          : {}),
+      }),
+      201,
+    )
+  })
+  routes.post('/storages/drive-authorization-checks', requireAdminMiddleware, async (c) => {
+    const parsed = z
+      .union([
+        z.strictObject({ scan: z.string().min(1).max(8192) }),
+        z.strictObject({
+          kind: z.literal('quark'),
+          source: z.literal('openlist'),
+          clientId: z.string().trim().min(1).max(256),
+          clientSecret: z.string().trim().min(1).max(512),
+          accessToken: z.string().trim().min(1).max(1024),
+          refreshToken: z.string().trim().min(1).max(1024),
+        }),
+        z.strictObject({
+          kind: z.literal('baidu'),
+          source: z.literal('openlist'),
+          relay: z.string().trim().url().max(512),
+          accessToken: z.string().trim().min(1).max(4096),
+          refreshToken: z.string().trim().min(1).max(4096),
+        }),
+      ])
+      .safeParse(await readJsonBody(c))
+    if (!parsed.success) return validationProblem(c, parsed.error, 'body')
+    c.header('Cache-Control', 'private, no-store')
+    if ('scan' in parsed.data)
+      return c.json(await checkDriveSignIn(c.get('deps'), credentialsSecret(c), parsed.data.scan))
+    if (parsed.data.kind === 'baidu') {
+      return c.json(
+        await importDriveTokens(c.get('deps'), credentialsSecret(c), {
+          kind: 'baidu',
+          clientId: parsed.data.relay,
+          accessToken: parsed.data.accessToken,
+          refreshToken: parsed.data.refreshToken,
+        }),
+      )
+    }
+    return c.json(await importDriveTokens(c.get('deps'), credentialsSecret(c), parsed.data))
+  })
+
   routes.post('/storages/aliyundrive/scans', requireAdminMiddleware, async (c) => {
     const body = await readJsonBody(c)
     if (body === INVALID_JSON) return problem(c, 400, 'invalid-json', 'Request body must be valid JSON')
@@ -633,6 +732,38 @@ function registerStorageRoutes(routes: Hono<StorageEnv>) {
     }
     setPageLinks(c, parsed.data, result.total)
     return c.json(pageRepresentation(result.items, page, pageSize, result.total))
+  })
+
+  routes.get('/storages/cookie-cloud', requireAdminMiddleware, async (c) => {
+    const summary = await getCookieCloudSummary(c.get('deps'))
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(summary)
+  })
+
+  routes.put('/storages/cookie-cloud', requireAdminMiddleware, async (c) => {
+    const body = await readJsonBody(c)
+    if (body === INVALID_JSON) return problem(c, 400, 'invalid-json', 'Request body must be valid JSON')
+    const parsed = cookieCloudInputSchema.safeParse(body)
+    if (!parsed.success) return validationProblem(c, parsed.error, 'body')
+    try {
+      const summary = await syncCookieCloud(c.get('deps'), parsed.data)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(summary)
+    } catch (error) {
+      if (error instanceof CookieCloudError) {
+        if (error.reason === 'not_found') return problem(c, 404, 'cookie-cloud-not-found', error.message)
+        if (error.reason === 'config' || error.reason === 'decryption') {
+          return problem(c, 422, 'cookie-cloud-invalid', error.message)
+        }
+        return problem(c, 502, 'cookie-cloud-unavailable', error.message)
+      }
+      throw error
+    }
+  })
+
+  routes.delete('/storages/cookie-cloud', requireAdminMiddleware, async (c) => {
+    await deleteCookieCloud(c.get('deps'))
+    return c.body(null, 204)
   })
 
   routes.get('/storages/routing', requireAdminMiddleware, async (c) => {

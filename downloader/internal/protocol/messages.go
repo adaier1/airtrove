@@ -157,6 +157,7 @@ type ManifestFile struct {
 	Tags        *FileTags    `json:"tags,omitempty"`
 	DurationMs  *int64       `json:"durationMs,omitempty"`
 	ContentHash *ContentHash `json:"contentHash,omitempty"`
+	Digests     *DriveHashes `json:"digests,omitempty"`
 }
 
 type ContentHash struct {
@@ -164,9 +165,30 @@ type ContentHash struct {
 	Proof string `json:"proof"`
 }
 
+type DriveHashes struct {
+	MD5           string      `json:"md5,omitempty"`
+	SHA1          string      `json:"sha1,omitempty"`
+	SHA256        string      `json:"sha256,omitempty"`
+	GCID          string      `json:"gcid,omitempty"`
+	CID           string      `json:"cid,omitempty"`
+	PrefixMD5     string      `json:"prefixMd5,omitempty"`
+	PrefixSHA1    string      `json:"prefixSha1,omitempty"`
+	PartMD5       []string    `json:"partMd5,omitempty"`
+	PartSizeBytes int64       `json:"partSizeBytes,omitempty"`
+	Proof         *DriveProof `json:"proof,omitempty"`
+}
+
+type DriveProof struct {
+	Key   string   `json:"key"`
+	SHA1  string   `json:"sha1,omitempty"`
+	Codes []string `json:"codes,omitempty"`
+}
+
 type UploadChallenge struct {
-	Seed   string `json:"seed"`
-	Ticket string `json:"ticket"`
+	Algorithms    []string `json:"algorithms,omitempty"`
+	PartSizeBytes int64    `json:"partSizeBytes,omitempty"`
+	Seed          string   `json:"seed"`
+	Ticket        string   `json:"ticket"`
 }
 
 type UploadChallengeResponse struct {
@@ -201,15 +223,16 @@ type ManifestResponse struct {
 }
 
 type UploadPartGrant struct {
-	PartNumber   int               `json:"partNumber"`
-	URL          string            `json:"url"`
-	Method       string            `json:"method"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	ContentRange string            `json:"contentRange,omitempty"`
-	RangeStart   *int64            `json:"rangeStart,omitempty"`
-	RangeEnd     *int64            `json:"rangeEnd,omitempty"`
-	Mode         string            `json:"mode,omitempty"`
-	ExpiresAt    int64             `json:"expiresAt"`
+	ResponseCheck string            `json:"responseCheck,omitempty"`
+	PartNumber    int               `json:"partNumber"`
+	URL           string            `json:"url"`
+	Method        string            `json:"method"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	ContentRange  string            `json:"contentRange,omitempty"`
+	RangeStart    *int64            `json:"rangeStart,omitempty"`
+	RangeEnd      *int64            `json:"rangeEnd,omitempty"`
+	Mode          string            `json:"mode,omitempty"`
+	ExpiresAt     int64             `json:"expiresAt"`
 }
 
 type UploadSession struct {
@@ -237,6 +260,23 @@ type UploadSession struct {
 
 func (s UploadSession) IsInstantUpload() bool {
 	return s.InstantUpload || s.Skipped || s.Status == UploadStatusCompleted
+}
+
+func (s UploadSession) HeldBytes() int64 {
+	if s.IsInstantUpload() {
+		return s.TotalBytes
+	}
+	var held int64
+	seen := make(map[int]bool, len(s.UploadedParts))
+	for _, part := range s.UploadedParts {
+		if seen[part.PartNumber] || part.PartNumber < 1 || part.PartNumber > s.PartCount {
+			continue
+		}
+		seen[part.PartNumber] = true
+		remaining := s.TotalBytes - int64(part.PartNumber-1)*s.PartSizeBytes
+		held += max(int64(0), min(remaining, s.PartSizeBytes))
+	}
+	return held
 }
 
 type PartGrantsRequest struct {

@@ -1,10 +1,10 @@
-import type { StorageDirectoryKey, StorageHealth, StorageSummary } from '@shared/types/storage'
+import type { CookieCloudSummary, StorageDirectoryKey, StorageHealth, StorageSummary } from '@shared/types/storage'
+import { DRIVE_REAUTHORIZATION_MESSAGE, isCookieCloudPrimaryDrive, isSessionDrive } from '@shared/types/storage'
 import {
   Check,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
-  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -17,7 +17,6 @@ import {
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 import { AdminGlyph, GlyphTile } from '@/components/admin/admin-glyphs'
 import { adminButtonClass, adminButtonLightClass, DotLabel } from '@/components/admin/admin-ui'
 import { authorizeAliyunDrive } from '@/components/admin/aliyundrive-authorization'
@@ -31,6 +30,7 @@ import {
   buildWizardStorageInput,
   type CapacityUnit,
   createWizardForm,
+  driveCredentialsError,
   extractB2Region,
   getStoragePreset,
   isRegionDrivenPreset,
@@ -50,6 +50,8 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Switch } from '@/components/ui/switch'
 import { checkStorageHealth, createStorage, testStorage } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import { DriveFields } from './drive-fields'
+import { ProviderGuideCard } from './provider-guide-card'
 
 type WizardStep = 'choose' | 'connect' | 'location' | 'done'
 
@@ -62,6 +64,9 @@ type TestStatus =
 interface AddStorageWizardProps {
   open: boolean
   existingCount: number
+  existingStorages?: StorageSummary[]
+  cookieCloud?: CookieCloudSummary
+  onOpenCookieCloud?: () => void
   onOpenChange: (open: boolean) => void
   onCreated: (storage: StorageSummary, health?: StorageHealth) => void
   onScanCreated: (storage: StorageSummary) => void
@@ -78,6 +83,9 @@ const STEPS: readonly { id: Exclude<WizardStep, 'done'>; labelKey: string }[] = 
 export function AddStorageWizard({
   open,
   existingCount,
+  existingStorages = [],
+  cookieCloud,
+  onOpenCookieCloud,
   onOpenChange,
   onCreated,
   onScanCreated,
@@ -143,9 +151,19 @@ export function AddStorageWizard({
   const preset = getStoragePreset(form.presetId)
   const drivePresets = STORAGE_PRESETS.filter((item) => item.group === 'drive')
   const objectPresets = STORAGE_PRESETS.filter((item) => item.group === 'object')
+  const usedCookieCloudDrives = new Set(
+    existingStorages
+      .filter((item) => item.cookieCloud || item.kind === 'quark' || item.kind === 'uc' || item.kind === 'tianyi')
+      .map((item) => item.kind),
+  )
 
   function selectPreset(presetId: StoragePresetId) {
-    setForm(createWizardForm(presetId, isFirstStorage))
+    const next = createWizardForm(presetId, isFirstStorage)
+    if (isSessionDrive(presetId)) next.name = t(getStoragePreset(presetId).labelKey)
+    if (isCookieCloudPrimaryDrive(presetId) && usedCookieCloudDrives.has(presetId)) {
+      next.useCookieCloud = false
+    }
+    setForm(next)
     setFieldErrors({})
     setOauthError(null)
     setAuthorizedAccount(null)
@@ -189,6 +207,9 @@ export function AddStorageWizard({
       if (!endpoint) errors.endpoint = t('storageWizardFieldRequired')
       else if (!isValidHttpUrl(endpoint)) errors.endpoint = t('storageWizardInvalidUrl')
       if (!form.zpanAuthorization) errors.zpanAuthorization = t('storageWizardOAuthRequired')
+    } else if (isSessionDrive(preset.kind)) {
+      const error = driveCredentialsError(preset.kind, form)
+      if (error) errors.driveAuthorization = t(error)
     } else if (preset.kind === 'google_drive') {
       if (!form.clientId.trim()) errors.clientId = t('storageWizardFieldRequired')
       if (!form.clientSecret.trim()) errors.clientSecret = t('storageWizardFieldRequired')
@@ -361,15 +382,11 @@ export function AddStorageWizard({
   const stepIndex = STEPS.findIndex((item) => item.id === step)
   const resolvedEndpoint = resolveWizardEndpoint(form)
   const resolvedPrefix = resolveWizardPrefix(form)
-  const oauthCallbackUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/storages/${preset.kind === 'google_drive' ? 'google-drive' : preset.kind}/callback`
-      : '/api/storages/google-drive/callback'
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full gap-0 bg-ground-raise p-0 sm:max-w-xl data-[side=right]:sm:max-w-xl">
-        <SheetHeader className="shrink-0 gap-1.5 border-line border-b px-6 pt-5 pr-14 pb-4">
+        <SheetHeader className="shrink-0 gap-1.5 border-line border-b px-6 pt-5 pr-14 pb-4 max-[400px]:pl-4">
           <SheetTitle className="font-bold text-[18px] text-ink tracking-[-0.01em]">{t('addStorage')}</SheetTitle>
           <SheetDescription className="text-[13px] text-ink-3">
             {step === 'choose'
@@ -381,12 +398,12 @@ export function AddStorageWizard({
                   : t('storageWizardDoneDesc')}
           </SheetDescription>
           {step !== 'done' ? (
-            <nav aria-label={t('addStorage')} className="mt-2 flex items-center gap-2 pt-1">
+            <nav aria-label={t('addStorage')} className="mt-2 flex items-center gap-2 pt-1 max-[400px]:gap-1">
               {STEPS.map((item, idx) => {
                 const active = item.id === step
                 const completed = idx < stepIndex
                 return (
-                  <div key={item.id} className="flex items-center gap-2">
+                  <div key={item.id} className="flex items-center gap-2 max-[400px]:gap-1">
                     <button
                       type="button"
                       disabled={!completed}
@@ -394,7 +411,7 @@ export function AddStorageWizard({
                         if (completed) setStep(item.id)
                       }}
                       className={cn(
-                        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-semibold transition-colors',
+                        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-semibold transition-colors max-[400px]:px-2',
                         active && 'bg-brand text-brand-ink',
                         completed && 'bg-glass-hover text-ink hover:bg-ink/20',
                         !active && !completed && 'bg-glass text-ink-3',
@@ -413,7 +430,7 @@ export function AddStorageWizard({
           ) : null}
         </SheetHeader>
 
-        <div className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="flex-1 overflow-y-auto px-6 py-5 max-[400px]:px-4">
           {step === 'choose' ? (
             <div className="flex flex-col gap-5">
               <div>
@@ -421,9 +438,20 @@ export function AddStorageWizard({
                   {t('storageWizardGroupDrives')}
                 </h3>
                 <div className="grid gap-2.5 sm:grid-cols-2">
-                  {drivePresets.map((item) => (
-                    <ProviderCard key={item.id} preset={item} onSelect={() => selectPreset(item.id)} />
-                  ))}
+                  {drivePresets.map((item) => {
+                    const alreadyAdded =
+                      (item.kind === 'quark' || item.kind === 'uc' || item.kind === 'tianyi') &&
+                      usedCookieCloudDrives.has(item.kind)
+                    return (
+                      <ProviderCard
+                        key={item.id}
+                        preset={item}
+                        disabled={alreadyAdded}
+                        badge={alreadyAdded ? t('storageDriveAlreadyAdded') : undefined}
+                        onSelect={() => selectPreset(item.id)}
+                      />
+                    )
+                  })}
                 </div>
               </div>
 
@@ -507,8 +535,21 @@ export function AddStorageWizard({
                 </div>
               ) : null}
 
-              {preset.kind !== 'aliyundrive' || form.aliyunDriveMode === 'app' ? (
-                <ProviderGuideCard preset={preset} oauthCallbackUrl={oauthCallbackUrl} />
+              {isSessionDrive(preset.kind) ? (
+                <DriveFields
+                  kind={preset.kind}
+                  value={form}
+                  cookieCloud={cookieCloud}
+                  cookieCloudTaken={isCookieCloudPrimaryDrive(preset.kind) && usedCookieCloudDrives.has(preset.kind)}
+                  onOpenCookieCloud={onOpenCookieCloud}
+                  onChange={(patch) => {
+                    clearFieldError('driveAuthorization')
+                    updateForm(patch)
+                  }}
+                  error={fieldErrors.driveAuthorization}
+                />
+              ) : preset.kind !== 'zpan' && (preset.kind !== 'aliyundrive' || form.aliyunDriveMode === 'app') ? (
+                <ProviderGuideCard id={preset.id} />
               ) : null}
 
               {preset.kind === 'aliyundrive' ? (
@@ -567,6 +608,22 @@ export function AddStorageWizard({
                       ) : null}
                     </>
                   ) : null}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-glass/50 px-3.5 py-2.5 text-[12px]">
+                    {cookieCloud?.drives?.includes('aliyundrive') ? (
+                      <DotLabel tone="ok">{t('storageDriveCookieCloudShareReady')}</DotLabel>
+                    ) : (
+                      <span className="text-ink-3">{t('storageDriveCookieCloudShareHint')}</span>
+                    )}
+                    {onOpenCookieCloud && !cookieCloud?.drives?.includes('aliyundrive') ? (
+                      <button
+                        type="button"
+                        onClick={onOpenCookieCloud}
+                        className="font-semibold text-[12px] text-ink underline underline-offset-4 hover:text-ink-2"
+                      >
+                        {t('cookieCloudConfigure')}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
 
@@ -876,7 +933,7 @@ export function AddStorageWizard({
                 </div>
               ) : null}
 
-              {preset.kind !== 'google_drive' ? (
+              {preset.kind !== 'google_drive' && !isSessionDrive(preset.kind) ? (
                 <div className="rounded-xl border border-line bg-glass px-3.5 py-2.5">
                   <button
                     type="button"
@@ -1033,7 +1090,7 @@ export function AddStorageWizard({
                 <Input
                   value={form.name}
                   onChange={(event) => updateForm({ name: event.target.value })}
-                  placeholder={preset.defaultName}
+                  placeholder={isSessionDrive(preset.kind) ? t(preset.labelKey) : preset.defaultName}
                 />
               </WizardField>
 
@@ -1258,7 +1315,11 @@ export function AddStorageWizard({
                       <DotLabel tone="ok">{t('storageHealthy')}</DotLabel>
                     ) : createdHealth?.status === 'offline' ? (
                       <div className="flex flex-wrap items-center gap-2">
-                        <DotLabel tone="warn">{createdHealth.message || t('storageUnreachable')}</DotLabel>
+                        <DotLabel tone="warn">
+                          {createdHealth.message === DRIVE_REAUTHORIZATION_MESSAGE
+                            ? t('storageDriveNeedsAuthorization')
+                            : createdHealth.message || t('storageUnreachable')}
+                        </DotLabel>
                         <button
                           type="button"
                           onClick={() => {
@@ -1298,7 +1359,7 @@ export function AddStorageWizard({
           ) : null}
         </div>
 
-        <div className="flex shrink-0 items-center justify-between gap-2 border-line border-t bg-glass px-6 py-3.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-line border-t bg-glass px-6 py-3.5 max-[400px]:px-4 max-[400px]:[&_button]:h-10 max-[400px]:[&_button]:px-2.5 max-[400px]:[&_svg]:hidden">
           {step === 'choose' ? (
             <>
               <span className="text-[12px] text-ink-3">{t('storageWizardChooseFootnote')}</span>
@@ -1368,160 +1429,41 @@ export function AddStorageWizard({
   )
 }
 
-function ProviderCard({ preset, onSelect }: { preset: StoragePreset; onSelect: () => void }) {
+function ProviderCard({
+  preset,
+  disabled,
+  badge,
+  onSelect,
+}: {
+  preset: StoragePreset
+  disabled?: boolean
+  badge?: string
+  onSelect: () => void
+}) {
   const { t } = useTranslation()
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onSelect}
-      className="group flex items-start gap-3 rounded-xl border border-line bg-ground p-3.5 text-left transition-colors hover:border-ink/25 hover:bg-glass-hover"
+      className={cn(
+        'group flex items-start gap-3 rounded-xl border border-line bg-ground p-3.5 text-left transition-colors',
+        disabled ? 'cursor-not-allowed opacity-55' : 'hover:border-ink/25 hover:bg-glass-hover',
+      )}
     >
       <GlyphTile name={preset.glyph} />
       <div className="min-w-0 flex-1">
-        <b className="block truncate font-semibold text-[14px] text-ink">{t(preset.labelKey)}</b>
+        <div className="flex items-center justify-between gap-2">
+          <b className="block truncate font-semibold text-[14px] text-ink">{t(preset.labelKey)}</b>
+          {badge ? (
+            <span className="shrink-0 rounded-full border border-line bg-glass px-2 py-0.5 font-medium text-[11px] text-ink-3">
+              {badge}
+            </span>
+          ) : null}
+        </div>
         <span className="mt-0.5 block text-[12px] text-ink-3 leading-snug">{t(preset.descKey)}</span>
       </div>
     </button>
-  )
-}
-
-function ProviderGuideCard({ preset, oauthCallbackUrl }: { preset: StoragePreset; oauthCallbackUrl: string }) {
-  const { t } = useTranslation()
-  const isOAuth = preset.kind === 'google_drive' || preset.kind === 'onedrive' || preset.kind === 'aliyundrive'
-
-  const guideConfig: Partial<
-    Record<
-      StoragePresetId,
-      {
-        titleKey: string
-        consoleLabelKey?: string
-        secondaryLabelKey?: string
-        steps: readonly string[]
-      }
-    >
-  > = {
-    google_drive: {
-      titleKey: 'storageWizardGdriveGuideTitle',
-      consoleLabelKey: 'storageWizardGdriveConsoleLink',
-      secondaryLabelKey: 'storageWizardGdriveApiLink',
-      steps: ['storageWizardGdriveGuideStep1', 'storageWizardGdriveGuideStep2', 'storageWizardGdriveGuideStep3'],
-    },
-    onedrive: {
-      titleKey: 'storageWizardOneDriveGuideTitle',
-      consoleLabelKey: 'storageWizardOneDriveConsoleLink',
-      steps: ['storageWizardOneDriveGuideStep1', 'storageWizardOneDriveGuideStep2', 'storageWizardOneDriveGuideStep3'],
-    },
-    aliyundrive: {
-      titleKey: 'storageWizardAliyunDriveGuideTitle',
-      consoleLabelKey: 'storageWizardAliyunDriveConsoleLink',
-      steps: [
-        'storageWizardAliyunDriveGuideStep1',
-        'storageWizardAliyunDriveGuideStep2',
-        'storageWizardAliyunDriveGuideStep3',
-      ],
-    },
-    s3_r2: {
-      titleKey: 'storageWizardR2GuideTitle',
-      consoleLabelKey: 'storageWizardR2ConsoleLink',
-      secondaryLabelKey: 'storageWizardR2TokenLink',
-      steps: ['storageWizardR2GuideStep1', 'storageWizardR2GuideStep2', 'storageWizardR2GuideStep3'],
-    },
-    s3_b2: {
-      titleKey: 'storageWizardB2GuideTitle',
-      consoleLabelKey: 'storageWizardB2ConsoleLink',
-      secondaryLabelKey: 'storageWizardB2KeyLink',
-      steps: ['storageWizardB2GuideStep1', 'storageWizardB2GuideStep2', 'storageWizardB2GuideStep3'],
-    },
-    s3_aws: {
-      titleKey: 'storageWizardAwsGuideTitle',
-      consoleLabelKey: 'storageWizardAwsConsoleLink',
-      secondaryLabelKey: 'storageWizardAwsIamLink',
-      steps: ['storageWizardAwsGuideStep1', 'storageWizardAwsGuideStep2', 'storageWizardAwsGuideStep3'],
-    },
-    s3_oss: {
-      titleKey: 'storageWizardOssGuideTitle',
-      consoleLabelKey: 'storageWizardOssConsoleLink',
-      secondaryLabelKey: 'storageWizardOssRamLink',
-      steps: ['storageWizardOssGuideStep1', 'storageWizardOssGuideStep2', 'storageWizardOssGuideStep3'],
-    },
-    s3_cos: {
-      titleKey: 'storageWizardCosGuideTitle',
-      consoleLabelKey: 'storageWizardCosConsoleLink',
-      secondaryLabelKey: 'storageWizardCosCamLink',
-      steps: ['storageWizardCosGuideStep1', 'storageWizardCosGuideStep2', 'storageWizardCosGuideStep3'],
-    },
-    s3_minio: {
-      titleKey: 'storageWizardMinioGuideTitle',
-      consoleLabelKey: 'storageWizardMinioDocsLink',
-      steps: ['storageWizardMinioGuideStep1', 'storageWizardMinioGuideStep2', 'storageWizardMinioGuideStep3'],
-    },
-    s3_other: {
-      titleKey: 'storageWizardS3OtherGuideTitle',
-      steps: ['storageWizardS3OtherGuideStep1', 'storageWizardS3OtherGuideStep2'],
-    },
-  }
-
-  const config = guideConfig[preset.id]
-  if (!config) return null
-
-  return (
-    <div className="rounded-xl border border-line bg-glass p-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-semibold text-[13px] text-ink">{t(config.titleKey)}</span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {preset.consoleUrl && config.consoleLabelKey ? (
-            <a
-              href={preset.consoleUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md bg-glass-hover px-2.5 py-1 font-semibold text-[11px] text-ink hover:bg-ink/20"
-            >
-              {t(config.consoleLabelKey)}
-              <ExternalLink className="size-3" aria-hidden="true" />
-            </a>
-          ) : null}
-          {preset.secondaryConsoleUrl && config.secondaryLabelKey ? (
-            <a
-              href={preset.secondaryConsoleUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md bg-glass-hover px-2.5 py-1 font-semibold text-[11px] text-ink hover:bg-ink/20"
-            >
-              {t(config.secondaryLabelKey)}
-              <ExternalLink className="size-3" aria-hidden="true" />
-            </a>
-          ) : null}
-        </div>
-      </div>
-
-      <ol className="mt-2.5 list-decimal space-y-1 pl-4 text-[12px] text-ink-2 leading-relaxed">
-        {config.steps.map((stepKey) => (
-          <li key={stepKey}>{t(stepKey)}</li>
-        ))}
-      </ol>
-
-      {isOAuth ? (
-        <div className="mt-3 border-line border-t pt-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-[12px] text-ink-2">{t('storageWizardCallbackUrl')}</span>
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(oauthCallbackUrl)
-                toast.success(t('storageWizardCopied'))
-              }}
-              className="inline-flex items-center gap-1 rounded-md bg-glass-hover px-2 py-1 font-semibold text-[11px] text-ink hover:bg-ink/20"
-            >
-              <Copy className="size-3" aria-hidden="true" />
-              {t('storageWizardCopy')}
-            </button>
-          </div>
-          <code className="mt-1.5 block truncate rounded-md bg-ground px-2.5 py-1.5 font-mono text-[11px] text-ink-2">
-            {oauthCallbackUrl}
-          </code>
-        </div>
-      ) : null}
-    </div>
   )
 }
 

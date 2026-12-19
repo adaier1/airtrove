@@ -1,5 +1,15 @@
-import type { StorageCredentialsInput, StorageInput, StorageKind } from '@shared/types/storage'
-import type { AdminGlyphName } from './admin-glyphs'
+import {
+  DRIVE_ORIGINS,
+  isCookieCloudPrimaryDrive,
+  isDeviceDrive,
+  isSessionDrive,
+  SESSION_DRIVE_KINDS,
+  type SessionDriveKind,
+  type StorageCredentialsInput,
+  type StorageInput,
+  type StorageKind,
+} from '@shared/types/storage'
+import { type AdminGlyphName, STORAGE_GLYPHS } from './admin-glyphs'
 import {
   buildStorageDirectoriesCreate,
   createStorageDirectoriesForm,
@@ -11,6 +21,7 @@ export type StoragePresetId =
   | 'google_drive'
   | 'onedrive'
   | 'aliyundrive'
+  | SessionDriveKind
   | 's3_r2'
   | 's3_b2'
   | 's3_aws'
@@ -36,6 +47,66 @@ export interface StoragePreset {
   regionSuggestions?: readonly string[]
   consoleUrl?: string
   secondaryConsoleUrl?: string
+}
+
+const driveNames: Record<SessionDriveKind, string> = {
+  quark: '夸克网盘',
+  uc: 'UC 网盘',
+  '115': '115 网盘',
+  baidu: '百度网盘',
+  '123pan': '123 云盘',
+  tianyi: '天翼云盘',
+  mobile: '移动云盘',
+  pikpak: 'PikPak',
+  guangya: '光鸭云盘',
+}
+
+const driveConsoles: Partial<Record<SessionDriveKind, Pick<StoragePreset, 'consoleUrl' | 'secondaryConsoleUrl'>>> = {
+  '115': { consoleUrl: 'https://open.115.com/' },
+  baidu: {
+    consoleUrl: 'https://pan.baidu.com/union/console/applist',
+    secondaryConsoleUrl: 'https://pan.baidu.com/union/doc/使用入门/创建应用/',
+  },
+  '123pan': { consoleUrl: 'https://yun.123pan.cn/developer' },
+  guangya: { consoleUrl: 'https://www.guangyapan.com/#/app/token' },
+  mobile: {
+    consoleUrl: 'https://open.yun.139.com/open/index.html',
+    secondaryConsoleUrl: 'https://open.yun.139.com/open/index.html#/help-document-new/index?type=API',
+  },
+  pikpak: {
+    consoleUrl: 'https://mypikpak.com/drive/account/basic',
+    secondaryConsoleUrl:
+      'https://mypikpak.com/zh-CN/help-center/connected_apps/personal_access_tokens/create_personal_access_token',
+  },
+  quark: { consoleUrl: 'https://pan.quark.cn' },
+  uc: { consoleUrl: 'https://drive.uc.cn' },
+  tianyi: { consoleUrl: 'https://cloud.189.cn' },
+}
+
+function drivePreset(kind: SessionDriveKind): StoragePreset {
+  return {
+    id: kind,
+    kind,
+    group: 'drive',
+    glyph: STORAGE_GLYPHS[kind],
+    labelKey: `storageDrive_${kind}`,
+    descKey:
+      kind === 'pikpak'
+        ? 'storageDrivePat'
+        : kind === 'uc' || kind === 'tianyi' || kind === 'quark'
+          ? 'storageDriveCookieCloudDesc'
+          : kind === '123pan' || kind === 'mobile'
+            ? 'storageDriveDualAuthDesc'
+            : kind === 'baidu'
+              ? 'storageDriveBaiduDesc'
+              : 'storageDriveDeviceDesc',
+    defaultName: driveNames[kind],
+    defaultEndpoint: DRIVE_ORIGINS[kind],
+    defaultBucket: '',
+    defaultRegion: 'auto',
+    defaultForcePathStyle: true,
+    ...driveConsoles[kind],
+  }
 }
 
 export const STORAGE_PRESETS: readonly StoragePreset[] = [
@@ -86,7 +157,7 @@ export const STORAGE_PRESETS: readonly StoragePreset[] = [
     id: 'aliyundrive',
     kind: 'aliyundrive',
     group: 'drive',
-    glyph: 'cloud',
+    glyph: 'aliyundrive',
     labelKey: 'storagePresetAliyunDrive',
     descKey: 'storagePresetAliyunDriveDesc',
     defaultName: '阿里云盘',
@@ -96,6 +167,7 @@ export const STORAGE_PRESETS: readonly StoragePreset[] = [
     defaultForcePathStyle: true,
     consoleUrl: 'https://www.alipan.com/developer',
   },
+  ...SESSION_DRIVE_KINDS.map(drivePreset),
   {
     id: 's3_r2',
     kind: 's3',
@@ -265,7 +337,72 @@ export function parseCapacityInput(value: string, unit: CapacityUnit): { bytes: 
 
 export type WizardLocationMode = 'root' | 'app-folder' | 'custom'
 
-export interface WizardFormState {
+export interface DriveFieldsState {
+  openListAccess?: string
+  openListRefresh?: string
+  baiduMode?: 'openlist' | 'app'
+  baiduRelay?: string
+  baiduAccessToken?: string
+  baiduRefreshToken?: string
+  useCookieCloud?: boolean
+  appKey: string
+  personalAccessToken: string
+  driveAuthorization: string
+  clientId: string
+  clientSecret: string
+}
+
+export const emptyDriveFields: DriveFieldsState = {
+  appKey: '',
+  personalAccessToken: '',
+  driveAuthorization: '',
+  clientId: '',
+  clientSecret: '',
+}
+
+export function isUsingCookieCloud(kind: SessionDriveKind, form: DriveFieldsState): boolean {
+  if (!isCookieCloudPrimaryDrive(kind)) return false
+  if (kind === 'uc' || kind === 'tianyi' || kind === 'quark') return true
+  return Boolean(form.useCookieCloud)
+}
+
+export function driveCredentialsError(kind: SessionDriveKind, form: DriveFieldsState, editing = false) {
+  if (isUsingCookieCloud(kind, form)) return
+  if (isDeviceDrive(kind)) {
+    if (
+      !form.driveAuthorization &&
+      (!editing ||
+        form.clientId.trim() ||
+        form.clientSecret.trim() ||
+        form.appKey.trim() ||
+        form.openListAccess ||
+        form.openListRefresh ||
+        form.baiduAccessToken?.trim() ||
+        form.baiduRefreshToken?.trim())
+    )
+      return 'storageDriveSignInRequired'
+    return
+  }
+  if (kind === '123pan') {
+    if (editing && !form.clientId.trim() && !form.clientSecret.trim()) return
+    if (!form.clientId.trim() || !form.clientSecret.trim()) return 'storageWizardFieldRequired'
+    return
+  }
+  if (kind === 'pikpak') return !editing && !form.personalAccessToken.trim() ? 'storageWizardFieldRequired' : undefined
+  if (!editing) return 'storageDriveUnavailable'
+}
+
+export function driveCredentials(kind: SessionDriveKind, form: DriveFieldsState): StorageCredentialsInput {
+  if (isUsingCookieCloud(kind, form)) return { cookieCloud: true }
+  if (isDeviceDrive(kind) && form.driveAuthorization) return { authorization: form.driveAuthorization }
+  if (kind === '123pan' && form.clientId.trim() && form.clientSecret.trim())
+    return { clientId: form.clientId.trim(), clientSecret: form.clientSecret.trim() }
+  if (kind === 'pikpak' && form.personalAccessToken.trim())
+    return { personalAccessToken: form.personalAccessToken.trim() }
+  return {}
+}
+
+export interface WizardFormState extends DriveFieldsState {
   presetId: StoragePresetId
   name: string
   r2AccountId: string
@@ -285,8 +422,6 @@ export interface WizardFormState {
   aliyunDriveAuthorization: string
   aliyunDriveMode: 'scan' | 'app'
   aliyunDriveRelay: string
-  clientId: string
-  clientSecret: string
   refreshToken: string
   tenantId: string
   forcePathStyle: boolean
@@ -317,8 +452,16 @@ export function createWizardForm(presetId: StoragePresetId, isDefault: boolean):
     aliyunDriveAuthorization: '',
     aliyunDriveMode: 'scan',
     aliyunDriveRelay: ALIYUNDRIVE_DEFAULT_RELAY,
-    clientId: '',
-    clientSecret: '',
+    ...emptyDriveFields,
+    ...(preset.kind === 'baidu'
+      ? {
+          baiduMode: 'openlist' as const,
+          baiduRelay: ALIYUNDRIVE_DEFAULT_RELAY,
+          baiduAccessToken: '',
+          baiduRefreshToken: '',
+        }
+      : {}),
+    useCookieCloud: isCookieCloudPrimaryDrive(preset.kind),
     refreshToken: '',
     tenantId: '',
     forcePathStyle: preset.defaultForcePathStyle,
@@ -365,6 +508,8 @@ export function buildWizardStorageInput(form: WizardFormState): StorageInput {
     credentials = {
       authorization: form.aliyunDriveAuthorization,
     }
+  } else if (isSessionDrive(preset.kind)) {
+    credentials = driveCredentials(preset.kind, form)
   } else if (preset.kind === 'google_drive') {
     credentials = {
       clientId: form.clientId.trim(),

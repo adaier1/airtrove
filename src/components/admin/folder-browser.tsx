@@ -1,7 +1,7 @@
-import type { StorageCredentialsInput } from '@shared/types/storage'
+import type { StorageCredentialsInput, StorageKind } from '@shared/types/storage'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronRight, Folder, FolderSearch, LoaderCircle, RotateCw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listStorageFolders } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -13,7 +13,7 @@ export interface FolderChoice {
 
 interface FolderBrowserProps {
   storageId?: string
-  kind: 'zpan' | 'google_drive' | 'onedrive' | 'aliyundrive'
+  kind: Exclude<StorageKind, 's3'>
   endpoint: string
   bucket: string
   credentials?: StorageCredentialsInput
@@ -40,7 +40,11 @@ export function FolderBrowser({
   const { t } = useTranslation()
   const [trail, setTrail] = useState<TrailStep[]>(() => initialTrail(kind, value))
   const parent = trail.at(-1)?.locator ?? ''
-  const credentialsKey = credentialSignature(credentials ?? {})
+  const signature = credentials && JSON.stringify(credentials)
+  const credentialsKey = useMemo(
+    () => (signature ? crypto.getRandomValues(new Uint32Array(4)).join('-') : null),
+    [signature],
+  )
 
   const listing = useQuery({
     queryKey: ['storage-folders', storageId ?? '', kind, endpoint, bucket, parent, credentialsKey],
@@ -54,6 +58,7 @@ export function FolderBrowser({
         ...(credentials && Object.keys(credentials).length > 0 ? { credentials } : {}),
       }),
     retry: false,
+    gcTime: 0,
   })
 
   const reportedAuthorization = useRef<string | null>(null)
@@ -145,19 +150,6 @@ export function FolderBrowser({
       )}
     </div>
   )
-}
-
-function credentialSignature(credentials: StorageCredentialsInput): string {
-  return [
-    credentials.clientId,
-    credentials.clientSecret,
-    credentials.refreshToken,
-    credentials.authorization,
-    credentials.tenantId,
-    credentials.tokenEndpoint,
-  ]
-    .map((part) => part ?? '')
-    .join('\u0000')
 }
 
 function initialTrail(kind: FolderBrowserProps['kind'], value: string): TrailStep[] {

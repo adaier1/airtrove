@@ -5,6 +5,8 @@ import {
   buildWizardStorageInput,
   capacityBytesToInput,
   createWizardForm,
+  driveCredentials,
+  driveCredentialsError,
   extractB2Region,
   parseCapacityInput,
   parseRcloneConfig,
@@ -106,5 +108,47 @@ describe('storage-presets', () => {
 
     s3.capacityLimit = ''
     expect(buildWizardStorageInput(s3).capacityBytes).toBeUndefined()
+  })
+})
+
+describe('cloud drive accounts', () => {
+  it('only accepts a personal access token for PikPak', () => {
+    const form = createWizardForm('pikpak', true)
+    expect(driveCredentialsError('pikpak', form)).toBe('storageWizardFieldRequired')
+    expect(driveCredentialsError('pikpak', form, true)).toBeUndefined()
+    form.personalAccessToken = '  personal  '
+    expect(buildWizardStorageInput(form).credentials).toEqual({ personalAccessToken: 'personal' })
+    expect(driveCredentials('tianyi', form)).toEqual({ cookieCloud: true })
+    expect(driveCredentialsError('tianyi', form)).toBeUndefined()
+    expect(driveCredentials('uc', form)).toEqual({ cookieCloud: true })
+    expect(driveCredentialsError('uc', form)).toBeUndefined()
+    expect(driveCredentials('quark', form)).toEqual({ cookieCloud: true })
+    expect(driveCredentialsError('quark', form)).toBeUndefined()
+  })
+  it('defaults CookieCloud primary drives to CookieCloud and keeps 123 application credentials together', () => {
+    const form = createWizardForm('123pan', true)
+    expect(buildWizardStorageInput(form).credentials).toEqual({ cookieCloud: true })
+    form.useCookieCloud = false
+    expect(driveCredentialsError('123pan', form, true)).toBeUndefined()
+    form.clientSecret = ' secret '
+    expect(driveCredentialsError('123pan', form, true)).toBe('storageWizardFieldRequired')
+    form.clientId = ' app '
+    expect(driveCredentialsError('123pan', form)).toBeUndefined()
+    expect(buildWizardStorageInput(form).credentials).toEqual({ clientId: 'app', clientSecret: 'secret' })
+  })
+  it.each(['115', 'baidu', 'guangya', 'mobile'] as const)('sends only the sealed approval for %s', (kind) => {
+    const form = createWizardForm(kind, true)
+    form.useCookieCloud = false
+    expect(driveCredentialsError(kind, form)).toBe('storageDriveSignInRequired')
+    expect(driveCredentialsError(kind, form, true)).toBeUndefined()
+    form.clientId = 'app'
+    expect(driveCredentialsError(kind, form, true)).toBe('storageDriveSignInRequired')
+    form.driveAuthorization = 'approval'
+    expect(buildWizardStorageInput(form).credentials).toEqual({ authorization: 'approval' })
+  })
+  it('sends only the original Aliyun approval', () => {
+    const form = createWizardForm('aliyundrive', true)
+    form.aliyunDriveAuthorization = 'approval'
+    expect(buildWizardStorageInput(form).credentials).toEqual({ authorization: 'approval' })
   })
 })

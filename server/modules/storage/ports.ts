@@ -1,7 +1,9 @@
 import type { FailureStreaks } from '@server/kernel/health'
 import type { Leases, SiteSettings } from '@server/modules/platform'
+import type { CookieCloudConfig, CookieCloudSessions } from '@shared/settings'
 import type { HealthStatus } from '@shared/types/common'
 import type {
+  DeviceDriveKind,
   DownloadUploadPartGrant,
   StorageCredentialsInput,
   StorageDirectories,
@@ -13,6 +15,7 @@ export interface StorageOptions {
   forcePathStyle: boolean
   directories?: StorageDirectories
   folderPath?: string
+  cookieCloud?: boolean
 }
 
 export interface StorageConfig {
@@ -21,9 +24,18 @@ export interface StorageConfig {
   bucket: string
   region: string
   prefix: string | null
-  credentials: StorageCredentialsInput
+  credentials: StorageCredentialsInput & {
+    driveSession?: string
+    shareSession?: string
+    authMode?: 'open' | 'web'
+  }
   options: StorageOptions
   session?: StorageSession
+  uploadState?: {
+    storageId: string
+    seal(value: unknown): Promise<string>
+    open(sealed: string): Promise<unknown>
+  }
 }
 
 export interface StorageSession {
@@ -37,7 +49,9 @@ export interface ZpanOAuthClient {
   clientSecret: string
 }
 
-export interface ZpanTokens {
+export type ZpanTokens = StorageOAuthTokens
+
+interface StorageOAuthTokens {
   accessToken: string
   refreshToken: string
   expiresAt: number
@@ -240,10 +254,40 @@ export interface StoragesRepo extends FailureStreaks {
   update(id: string, expectedUpdatedAt: number, input: UpdateStorageRecordInput): Promise<StorageRecord | null>
   softDelete(id: string, expectedUpdatedAt?: number): Promise<boolean>
   setHealth(id: string, health: StorageHealthPatch): Promise<StorageRecord | null>
-  saveCredentials(id: string, credentialsEncrypted: string): Promise<void>
+  saveCredentials(id: string, credentialsEncrypted: string, expectedEncrypted: string): Promise<boolean>
+}
+
+export interface DriveHashes {
+  md5?: string
+  sha1?: string
+  sha256?: string
+  gcid?: string
+  cid?: string
+  prefixSha1?: string
+  prefixMd5?: string
+  partMd5?: string[]
+  partSizeBytes?: number
+  proof?: { key: string; sha1: string } | { key: string; codes: [string, string] }
+}
+
+export class DriveProofRequired extends Error {
+  constructor(
+    readonly key: string,
+    readonly start: number,
+    readonly end: number,
+    readonly secondStart?: number,
+  ) {
+    super('The drive requires an additional file proof.')
+  }
+}
+
+export interface DigestRequest {
+  algorithms: readonly Exclude<keyof DriveHashes, 'proof' | 'partSizeBytes'>[]
+  partSizeBytes?: number
 }
 
 export interface CreateMultipartUploadInput {
+  digests?: DriveHashes
   objectKey: string
   fileName: string
   totalBytes: number
@@ -257,6 +301,7 @@ export interface CreateMultipartUploadResult {
   partSizeBytes?: number
   partCount?: number
   initialParts?: DownloadUploadPartGrant[]
+  uploadedParts?: Array<{ partNumber: number; etag: string }>
   instant?: boolean
   resultEtag?: string | null
   expiresAt?: number
@@ -271,8 +316,44 @@ export interface PresignUploadPartInput {
   expiresInSeconds: number
 }
 
+export interface ShareFile {
+  id: string
+  path: string
+  sizeBytes: number
+  revision?: string
+}
+
+export type CopyProgress = { phase: 'saving' } | { phase: 'saved' | 'verified'; id: string }
+
+export interface ShareInput {
+  url: string
+  passcode?: string
+}
+export interface TransferShareInput extends ShareInput {
+  source: ShareFile
+  targetKey: string
+  previous?: CopyProgress
+  checkpoint: (next: CopyProgress) => Promise<void>
+}
+
 export interface StorageGateway {
+  deviceAuth?: DriveDeviceAuth
+  authorizeApplication?(clientId: string, clientSecret: string): Promise<{ accessToken: string; expiresAt: number }>
+  listShareFiles?(config: StorageConfig, input: ShareInput): Promise<ShareFile[]>
+  transferShare?(config: StorageConfig, input: TransferShareInput): Promise<void>
   readonly uploadMode?: 'content_range' | 'sequential'
+  readonly digests?: DigestRequest
+  readonly rangeProof?: true
+  readonly relayPart?: (
+    config: StorageConfig,
+    input: {
+      objectKey: string
+      providerUploadId: string
+      partNumber: number
+      size: number
+      body: ReadableStream<Uint8Array>
+    },
+  ) => Promise<string>
   rapidUploadSeed?(accessToken: string): string
   probe(config: StorageConfig): Promise<void>
   createMultipartUpload(config: StorageConfig, input: CreateMultipartUploadInput): Promise<CreateMultipartUploadResult>
@@ -300,7 +381,11 @@ export interface StorageGateway {
   readChanges?(config: StorageConfig, root: string, checkpoint: string): Promise<StorageChanges | null>
   listFolders?(config: StorageConfig, input: { parent: string }): Promise<StorageFolder[]>
   locateUpload(config: StorageConfig, objectKey: string): Promise<string | null>
-  readQuota?(config: StorageConfig): Promise<{ totalBytes: number; usedBytes: number } | null>
+  readQuota?(config: StorageConfig): Promise<{
+    totalBytes: number
+    usedBytes: number
+    account?: { name?: string | null; tier?: string | null } | null
+  } | null>
 }
 
 export interface StorageFolder {
@@ -352,10 +437,58 @@ export interface StoredFilePage {
   foldersVisited?: number
 }
 
+export interface DriveDeviceClient {
+  appKey?: string
+  redirectUri?: string
+  kind: DeviceDriveKind
+  clientId: string
+  clientSecret?: string
+}
+
+export interface DriveDeviceCode {
+  clientDeviceId?: string
+  deviceId?: string
+  clientId?: string
+  deadline?: number
+  deviceCode: string
+  challenge?: { verifier: string; time: number; sign: string }
+}
+export interface DriveDeviceAuth {
+  importTokens?(client: DriveDeviceClient, accessToken: string, refreshToken: string): Promise<StorageOAuthTokens>
+  start(client: DriveDeviceClient): Promise<{
+    state: DriveDeviceCode
+    qrText?: string
+    userCode?: string
+    verificationUrl?: string
+    interval: number
+    expiresIn: number
+  }>
+  check(client: DriveDeviceClient, state: DriveDeviceCode): Promise<'waiting' | 'scanned' | StorageOAuthTokens>
+  refresh(client: DriveDeviceClient, refreshToken: string): Promise<StorageOAuthTokens>
+}
+
+export type CookieCloudErrorReason = 'config' | 'unavailable' | 'not_found' | 'decryption' | 'invalid'
+
+export class CookieCloudError extends Error {
+  constructor(
+    readonly reason: CookieCloudErrorReason,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options)
+    this.name = 'CookieCloudError'
+  }
+}
+
+export interface CookieCloudClient {
+  fetchSessions(config: CookieCloudConfig, now?: number): Promise<CookieCloudSessions>
+}
+
 export interface StorageDeps {
   storagesRepo?: StoragesRepo
   storageGateways?: Partial<Record<StorageKind, StorageGateway>>
   storedFileAccessCache?: StoredFileAccessCache
+  cookieCloud?: CookieCloudClient
   zpanOAuth?: ZpanOAuth
   googleDriveOAuth?: GoogleDriveOAuth
   oneDriveOAuth?: OneDriveOAuth
@@ -370,4 +503,5 @@ export interface Storage {
   storageGateways: Partial<Record<StorageKind, StorageGateway>>
   storedFileProxy: StoredFileProxy
   storedFileAccessCache: StoredFileAccessCache
+  cookieCloud: CookieCloudClient
 }

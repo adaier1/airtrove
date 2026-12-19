@@ -1,6 +1,6 @@
 # Self-hosting Airtrove
 
-You need a GitHub account, a Cloudflare account and a cloud drive Airtrove can write to: S3 or anything that speaks it (R2, MinIO and the like), ZPan, Google Drive, OneDrive or Aliyun Drive. Cloudflare builds and deploys your copy, so nothing runs on your machine.
+You need a GitHub account, a Cloudflare account and a cloud drive or S3-compatible bucket Airtrove can write to. Cloudflare builds and deploys your copy.
 
 ## Deploy your fork
 
@@ -23,6 +23,31 @@ The onboarding page then takes three steps in order:
 3. **Set up a downloader**: connect a cloud account at [cloud.tftt.cc](https://cloud.tftt.cc) to switch on hosted download, which comes with a free monthly allowance, or join a [download node](../downloader/README.md) you run.
 
 Metadata sources and members are set up in Admin once the three steps are done. Password-reset and notification mail goes out through [Cloudflare Email Service](https://developers.cloudflare.com/email-service/): onboard your sending domain, then set the sender address in Admin › Instance. [Accounts](accounts.md) covers account settings.
+
+## Connect a cloud drive
+
+In Admin › Storages, add an account, check the connection and choose a folder for downloads. If you run your own node, update it alongside Airtrove before choosing one of the new drives. Older nodes cannot answer the new file hash challenges. Existing Aliyun Drive and ZPan uploads use their original protocol.
+
+| Drive | What you need |
+| --- | --- |
+| Quark Drive | CookieCloud sync (recommended, also enables share transfers), a Quark Agent application, or OpenList tokens with the matching App ID and Sign Key |
+| UC Drive | CookieCloud sync (with `drive.uc.cn` in your CookieCloud domain whitelist) |
+| 115 | An App ID and the 115 app to scan the code; optional CookieCloud sync enables share transfers |
+| Baidu Netdisk | Your app's API Key and Secret Key, then approval in Baidu; optional CookieCloud sync enables share transfers |
+| Aliyun Drive | Authorization through Aliyun Drive; optional CookieCloud sync (with `localStorage` enabled) enables share transfers |
+| 123 Pan | Your open platform Client ID and Client Secret, or CookieCloud sync (with `localStorage` enabled) |
+| Tianyi Cloud | CookieCloud sync (with `cloud.189.cn` in your CookieCloud domain whitelist) |
+| China Mobile Cloud Drive | A [registered WEB application](https://open.yun.139.com/open/index.html#/help-document-new/index?type=API) with App ID, App Key and Secret Key, or CookieCloud sync |
+| Guangya | With a cloud membership, choose Become a developer in [TOKEN management](https://www.guangyapan.com/#/app/token). Enter the Client ID and approve in the Guangya app. |
+| PikPak | A [personal access token](https://mypikpak.com/en-US/help-center/connected_apps/personal_access_tokens) with file permissions. PikPak requires Premium to create one. |
+
+For CookieCloud sync, configure your CookieCloud server URL, UUID and end-to-end password once in Admin › Storages. Airtrove fetches only the encrypted payload (`GET /get/:uuid`) and decrypts it locally — your password is never sent to the CookieCloud server, and only whitelisted sessions for supported cloud drives are stored encrypted in D1; all unrelated websites are discarded immediately.
+
+The [OpenList Quark relay](https://github.com/OpenListTeam/OpenList-APIPages/blob/main/src/driver/quarkpan_oa.ts) sends the browser back to OpenList. It does not issue application signing keys. If you have the matching App ID and Sign Key, select Quark Drive on [OpenList](https://api.oplist.org/), approve access, then choose **Import from OpenList** in Airtrove. Paste the Access Token and Refresh Token into their separate fields. Airtrove verifies the account directly with Quark. Renewal sends the refresh token to `api.oplist.org` in a query parameter, which the relay may log. Agent grants never use this relay.
+
+Keep application secrets, CookieCloud passwords and personal tokens private. Airtrove stores credentials encrypted. Reconnect the drive or re-sync CookieCloud if a session expires.
+
+The node checks whether the drive already has the file and uploads missing data. Baidu parts pass through your instance in chunks of at most 4 MiB. Guangya uploads currently require an Aliyun OSS destination. The 123 Pan V1 open-platform upload API limits each file to 10 GB; CookieCloud web mode uses the web multipart protocol. Check a small upload and playback with your account before moving a library.
 
 ## Update
 

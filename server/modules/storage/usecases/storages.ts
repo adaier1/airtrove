@@ -1,5 +1,11 @@
+import { createHash } from 'node:crypto'
 import { generateUuidV7 } from '@server/kernel/domain/uuidv7'
-import { ResourceNotFoundError, ResourceUnavailableError, StaleWriteError } from '@server/kernel/errors'
+import {
+  ResourceConflictError,
+  ResourceNotFoundError,
+  ResourceUnavailableError,
+  StaleWriteError,
+} from '@server/kernel/errors'
 import {
   assertWithinLimit,
   ConnectorCredentialsUnreadableError,
@@ -12,6 +18,12 @@ import {
   normalizeStorageDirectory,
 } from '@shared/download-metadata'
 import {
+  DRIVE_ORIGINS,
+  DRIVE_REAUTHORIZATION_MESSAGE,
+  isCookieCloudDrive,
+  isCookieCloudPrimaryDrive,
+  isDeviceDrive,
+  isSessionDrive,
   STORAGE_DIRECTORY_KEYS,
   type StorageChoice,
   type StorageCredentialsInput,
@@ -32,6 +44,9 @@ import {
   openAliyunDriveDraftSession,
   redeemAliyunDriveGrant,
 } from './aliyundrive-authorization'
+import { resolveCookieCloudCredential } from './cookie-cloud'
+import { deviceCredentials, driveApproval, driveSession } from './drive-authorization'
+import { isFresh } from './rotating-session'
 import {
   createZpanSession,
   openZpanDraftSession,
@@ -44,6 +59,11 @@ const DEFAULT_ENDPOINTS: Partial<Record<StorageKind, string>> = {
   google_drive: 'https://www.googleapis.com',
   onedrive: 'https://graph.microsoft.com',
   aliyundrive: 'https://openapi.alipan.com',
+}
+
+function storageEndpoint(kind: StorageKind, endpoint?: string) {
+  if (isSessionDrive(kind)) return DRIVE_ORIGINS[kind]
+  return (endpoint?.trim() || DEFAULT_ENDPOINTS[kind] || '').replace(/\/+$/u, '')
 }
 
 const DEFAULT_BUCKETS: Partial<Record<StorageKind, string>> = {
@@ -173,9 +193,9 @@ async function buildDraftStorageConfig(
   },
 ): Promise<{ config: StorageConfig; zpanDraft: ZpanDraftSession | null }> {
   const rawCredentials = input.credentials ?? {}
-  const endpoint = (input.endpoint?.trim() || DEFAULT_ENDPOINTS[input.kind] || '').replace(/\/+$/u, '')
+  const endpoint = storageEndpoint(input.kind, input.endpoint)
 
-  let credentials: StorageCredentialsInput
+  let credentials: StorageConfig['credentials']
   let session: StorageSession | undefined
   let zpanDraft: ZpanDraftSession | null = null
   if (input.kind === 'zpan') {
@@ -192,6 +212,18 @@ async function buildDraftStorageConfig(
     const draft = await openAliyunDriveDraftSession(credentialsSecret, requireAliyunDriveAuthorization(rawCredentials))
     credentials = draft.credentials
     session = draft.session
+  } else if (isCookieCloudPrimaryDrive(input.kind) && rawCredentials.cookieCloud) {
+    const cookieSession = await resolveCookieCloudCredential(deps, input.kind)
+    if (!cookieSession) {
+      throw new StorageValidationError('credentials', 'Sync CookieCloud with this drive signed in first.')
+    }
+    credentials = { driveSession: cookieSession, shareSession: cookieSession, authMode: 'web' }
+  } else if (deps.storageGateways?.[input.kind]?.authorizeApplication) {
+    credentials = deviceCredentials(
+      (await applicationCredentials(deps, input.kind, rawCredentials)).applicationToken.accessToken,
+    )
+  } else if (isDeviceDrive(input.kind)) {
+    credentials = (await driveApproval(credentialsSecret, input.kind, rawCredentials)).draft
   } else {
     credentials = normalizeCredentials(input.kind, rawCredentials)
   }
@@ -259,6 +291,25 @@ export async function updateStorageRouting(
   return next
 }
 
+async function assertCookieCloudDriveAvailable(
+  repo: ReturnType<typeof requireStoragesRepo>,
+  credentialsSecret: string,
+  kind: StorageKind,
+  excludeStorageId?: string,
+): Promise<void> {
+  const page = await repo.list({ page: 1, pageSize: 100 })
+  for (const existing of page.items) {
+    if (existing.kind !== kind || existing.id === excludeStorageId) continue
+    if (existing.options.cookieCloud) {
+      throw new ResourceConflictError('This drive is already connected via CookieCloud.')
+    }
+    const stored = await decryptStorageCredentials(credentialsSecret, existing.credentialsEncrypted, existing.kind)
+    if (stored.cookieCloud) {
+      throw new ResourceConflictError('This drive is already connected via CookieCloud.')
+    }
+  }
+}
+
 export async function createStorage(
   deps: StorageDeps,
   credentialsSecret: string,
@@ -267,13 +318,27 @@ export async function createStorage(
   const repo = requireStoragesRepo(deps)
   await assertWithinLimit(deps, 'storages', async () => (await countedStorages(deps)).length)
   const now = Date.now()
-  const endpoint = (input.endpoint?.trim() || DEFAULT_ENDPOINTS[input.kind] || '').replace(/\/+$/u, '')
-  const credentials =
-    input.kind === 'zpan'
-      ? await redeemZpanGrant(credentialsSecret, requireZpanAuthorization(input.credentials), endpoint)
-      : input.kind === 'aliyundrive'
-        ? await redeemAliyunDriveGrant(credentialsSecret, requireAliyunDriveAuthorization(input.credentials))
-        : input.credentials
+  const endpoint = storageEndpoint(input.kind, input.endpoint)
+  const usingCookieCloud = Boolean(isCookieCloudPrimaryDrive(input.kind) && input.credentials.cookieCloud)
+  let credentials: StorageCredentialsInput | StoredCredentials
+  if (input.kind === 'zpan') {
+    credentials = await redeemZpanGrant(credentialsSecret, requireZpanAuthorization(input.credentials), endpoint)
+  } else if (input.kind === 'aliyundrive') {
+    credentials = await redeemAliyunDriveGrant(credentialsSecret, requireAliyunDriveAuthorization(input.credentials))
+  } else if (usingCookieCloud && isCookieCloudPrimaryDrive(input.kind)) {
+    await assertCookieCloudDriveAvailable(repo, credentialsSecret, input.kind)
+    const cookieSession = await resolveCookieCloudCredential(deps, input.kind)
+    if (!cookieSession) {
+      throw new StorageValidationError('credentials', 'Sync CookieCloud with this drive signed in first.')
+    }
+    credentials = { cookieCloud: true }
+  } else if (isDeviceDrive(input.kind)) {
+    credentials = (await driveApproval(credentialsSecret, input.kind, input.credentials)).credentials
+  } else if (deps.storageGateways?.[input.kind]?.authorizeApplication) {
+    credentials = await applicationCredentials(deps, input.kind, input.credentials)
+  } else {
+    credentials = input.credentials
+  }
   const credentialsEncrypted = await encryptConnectorPayload(
     credentialsSecret,
     normalizeCredentials(input.kind, credentials),
@@ -297,6 +362,7 @@ export async function createStorage(
       forcePathStyle: input.forcePathStyle !== false,
       ...(directories ? { directories } : {}),
       ...(folderPath ? { folderPath } : {}),
+      ...(usingCookieCloud ? { cookieCloud: true } : {}),
     },
     isDefault: input.isDefault ?? false,
     isEnabled: input.isEnabled ?? true,
@@ -318,8 +384,9 @@ export async function updateStorage(
   if (!current) return null
   if (current.updatedAt !== expectedUpdatedAt) throw new StaleWriteError()
 
-  const endpoint = patch.endpoint !== undefined ? patch.endpoint.trim().replace(/\/+$/u, '') : current.endpoint
+  const endpoint = patch.endpoint === undefined ? current.endpoint : storageEndpoint(current.kind, patch.endpoint)
   let credentialsEncrypted: string | undefined
+  let nextCookieCloud = current.options.cookieCloud
   if (current.kind === 'zpan') {
     const authorization = patch.credentials?.authorization?.trim()
     if (authorization) {
@@ -329,18 +396,36 @@ export async function updateStorage(
       throw new ZpanAuthorizationError('A ZPan storage moved to another address has to be authorized again.')
     }
   } else if (current.kind === 'aliyundrive') {
-    const authorization = patch.credentials?.authorization?.trim()
+    const { authorization: grant } = patch.credentials ?? {}
+    const authorization = grant?.trim()
     if (authorization) {
       const credentials = await redeemAliyunDriveGrant(credentialsSecret, authorization)
       credentialsEncrypted = await encryptConnectorPayload(
         credentialsSecret,
-        normalizeCredentials('aliyundrive', credentials),
+        normalizeCredentials(current.kind, credentials),
       )
     }
+  } else if (isCookieCloudPrimaryDrive(current.kind) && patch.credentials?.cookieCloud) {
+    await assertCookieCloudDriveAvailable(repo, credentialsSecret, current.kind, storageId)
+    const cookieSession = await resolveCookieCloudCredential(deps, current.kind)
+    if (!cookieSession) {
+      throw new StorageValidationError('credentials', 'Sync CookieCloud with this drive signed in first.')
+    }
+    credentialsEncrypted = await encryptConnectorPayload(credentialsSecret, { cookieCloud: true })
+    nextCookieCloud = true
+  } else if (isDeviceDrive(current.kind) && patch.credentials) {
+    const { credentials } = await driveApproval(credentialsSecret, current.kind, patch.credentials)
+    credentialsEncrypted = await encryptConnectorPayload(credentialsSecret, credentials)
+    nextCookieCloud = false
+  } else if (deps.storageGateways?.[current.kind]?.authorizeApplication && patch.credentials) {
+    const fresh = await applicationCredentials(deps, current.kind, patch.credentials)
+    credentialsEncrypted = await encryptConnectorPayload(credentialsSecret, fresh)
+    nextCookieCloud = false
   } else if (patch.credentials && Object.keys(patch.credentials).length > 0) {
     const existing = await readableCredentials(credentialsSecret, current.credentialsEncrypted, current.kind)
     const merged = mergeCredentials(current.kind, existing, patch.credentials)
     credentialsEncrypted = await encryptConnectorPayload(credentialsSecret, merged)
+    nextCookieCloud = false
   }
 
   const capacityBytes =
@@ -375,6 +460,7 @@ export async function updateStorage(
       forcePathStyle: patch.forcePathStyle !== undefined ? patch.forcePathStyle : current.options.forcePathStyle,
       ...(directories ? { directories } : {}),
       ...(folderPath ? { folderPath } : {}),
+      ...(nextCookieCloud ? { cookieCloud: true } : {}),
     },
     isDefault: patch.isDefault !== undefined ? patch.isDefault : current.isDefault,
     isEnabled: patch.isEnabled !== undefined ? patch.isEnabled : current.isEnabled,
@@ -416,13 +502,35 @@ export async function checkStorageHealth(
   let message = 'Connection check succeeded.'
   try {
     const config = await toStorageConfig(deps, credentialsSecret, record)
-    await gateway.probe(config)
+    try {
+      await gateway.probe(config)
+    } catch (probeError) {
+      if (
+        isCookieCloudPrimaryDrive(record.kind) &&
+        config.credentials.authMode === 'web' &&
+        probeError instanceof Error &&
+        probeError.message === DRIVE_REAUTHORIZATION_MESSAGE
+      ) {
+        const refreshed = await resolveCookieCloudCredential(deps, record.kind, { refresh: true })
+        if (!refreshed) throw probeError
+        await gateway.probe({
+          ...config,
+          credentials: { driveSession: refreshed, shareSession: refreshed, authMode: 'web' },
+        })
+      } else {
+        throw probeError
+      }
+    }
   } catch (error) {
+    if (error instanceof StaleWriteError) return storageHealth(await repo.get(storageId))
     status = 'offline'
     message = error instanceof Error ? error.message : 'Connection check failed.'
   }
 
-  const updated = await repo.setHealth(storageId, { status, message, checkedAt })
+  return storageHealth(await repo.setHealth(storageId, { status, message, checkedAt }))
+}
+
+function storageHealth(updated: StorageRecord | null): StorageHealth | null {
   if (!updated) return null
   return {
     status: updated.healthStatus,
@@ -445,12 +553,67 @@ export async function resolveStorageConfig(
   }
 }
 
+type ApplicationToken = { accessToken: string; expiresAt: number }
+type StoredCredentials = StorageConfig['credentials'] & { applicationToken?: ApplicationToken }
+const applications = new Map<string, { pending: Promise<ApplicationToken>; expiresAt?: number }>()
+async function applicationCredentials(deps: StorageDeps, kind: StorageKind, input: StorageCredentialsInput) {
+  const clientId = input.clientId?.trim()
+  const clientSecret = input.clientSecret?.trim()
+  const authorize = deps.storageGateways?.[kind]?.authorizeApplication
+  if (!clientId || !clientSecret || !authorize)
+    throw new StorageValidationError('credentials', 'Sign in to the drive first.')
+  const key = createHash('sha256')
+    .update(JSON.stringify([kind, clientId, clientSecret]))
+    .digest('hex')
+  const cached = applications.get(key)
+  if (cached && (cached.expiresAt === undefined || isFresh(cached.expiresAt)))
+    return { clientId, clientSecret, applicationToken: await cached.pending }
+  if (applications.size >= 64) applications.delete(applications.keys().next().value!)
+  const entry: { pending: Promise<ApplicationToken>; expiresAt?: number } = {
+    pending: authorize(clientId, clientSecret),
+  }
+  applications.set(key, entry)
+  try {
+    const applicationToken = await entry.pending
+    entry.expiresAt = applicationToken.expiresAt
+    return { clientId, clientSecret, applicationToken }
+  } catch (error) {
+    if (applications.get(key) === entry) applications.delete(key)
+    throw error
+  }
+}
+
 async function toStorageConfig(
   deps: StorageDeps,
   credentialsSecret: string,
   record: StorageRecord,
 ): Promise<StorageConfig> {
-  const credentials = await decryptStorageCredentials(credentialsSecret, record.credentialsEncrypted, record.kind)
+  let credentials = await decryptStorageCredentials(credentialsSecret, record.credentialsEncrypted, record.kind)
+  if (isCookieCloudPrimaryDrive(record.kind) && credentials.cookieCloud) {
+    const cookieSession = await resolveCookieCloudCredential(deps, record.kind)
+    if (!cookieSession) throw new ResourceConflictError(DRIVE_REAUTHORIZATION_MESSAGE)
+    credentials = { driveSession: cookieSession, shareSession: cookieSession, authMode: 'web' }
+  } else {
+    if (deps.storageGateways?.[record.kind]?.authorizeApplication) {
+      let token = credentials.applicationToken
+      if (!token || !isFresh(token.expiresAt)) {
+        const renewed = await applicationCredentials(deps, record.kind, credentials)
+        const sealed = await encryptConnectorPayload(credentialsSecret, renewed)
+        if (!(await requireStoragesRepo(deps).saveCredentials(record.id, sealed, record.credentialsEncrypted)))
+          throw new StaleWriteError()
+        token = renewed.applicationToken
+      }
+      credentials = deviceCredentials(token.accessToken)
+    }
+    if (isDeviceDrive(record.kind) && credentials.refreshToken) {
+      const session = driveSession(deps, credentialsSecret, record.id, record.kind, record.credentialsEncrypted)
+      credentials = deviceCredentials(await session.accessToken())
+    }
+    if (isCookieCloudDrive(record.kind)) {
+      const shareSession = await resolveCookieCloudCredential(deps, record.kind)
+      if (shareSession) credentials = { ...credentials, shareSession }
+    }
+  }
   return {
     kind: record.kind,
     endpoint: record.endpoint,
@@ -459,9 +622,20 @@ async function toStorageConfig(
     prefix: record.prefix,
     credentials,
     options: record.options,
-    ...(record.kind === 'zpan' ? { session: createZpanSession(deps, credentialsSecret, record.id, credentials) } : {}),
+    ...(isSessionDrive(record.kind)
+      ? {
+          uploadState: {
+            storageId: record.id,
+            seal: (value: unknown) => encryptConnectorPayload(credentialsSecret, value),
+            open: (sealed: string) => decryptConnectorPayload(credentialsSecret, sealed),
+          },
+        }
+      : {}),
+    ...(record.kind === 'zpan'
+      ? { session: createZpanSession(deps, credentialsSecret, record.id, record.credentialsEncrypted) }
+      : {}),
     ...(record.kind === 'aliyundrive'
-      ? { session: createAliyunDriveSession(deps, credentialsSecret, record.id, credentials) }
+      ? { session: createAliyunDriveSession(deps, credentialsSecret, record.id, record.credentialsEncrypted) }
       : {}),
   }
 }
@@ -484,8 +658,8 @@ async function decryptStorageCredentials(
   secret: string,
   envelope: string,
   kind: StorageKind,
-): Promise<StorageCredentialsInput> {
-  const payload = (await decryptConnectorPayload(secret, envelope)) as Partial<StorageCredentialsInput> | null
+): Promise<StoredCredentials> {
+  const payload = (await decryptConnectorPayload(secret, envelope)) as StoredCredentials | null
   if (!payload || typeof payload !== 'object') {
     throw new Error('Storage credentials are invalid.')
   }
@@ -493,11 +667,7 @@ async function decryptStorageCredentials(
 }
 
 // [spec: storages/new-credentials-after-new-secret]
-async function readableCredentials(
-  secret: string,
-  envelope: string,
-  kind: StorageKind,
-): Promise<StorageCredentialsInput> {
+async function readableCredentials(secret: string, envelope: string, kind: StorageKind): Promise<StoredCredentials> {
   try {
     return await decryptStorageCredentials(secret, envelope, kind)
   } catch (error) {
@@ -508,14 +678,15 @@ async function readableCredentials(
 
 function mergeCredentials(
   kind: StorageKind,
-  existing: StorageCredentialsInput,
+  existing: StoredCredentials,
   patch: Partial<StorageCredentialsInput>,
 ): StorageCredentialsInput {
-  const merged: StorageCredentialsInput = { ...existing }
-  const keys: Array<keyof StorageCredentialsInput> = [
+  const merged: StoredCredentials = { ...existing }
+  const keys: Array<Exclude<keyof StorageCredentialsInput, 'cookieCloud'>> = [
     'accessKeyId',
     'secretAccessKey',
     'sessionToken',
+    'personalAccessToken',
     'clientId',
     'clientSecret',
     'refreshToken',
@@ -524,18 +695,43 @@ function mergeCredentials(
   ]
   for (const key of keys) {
     const incoming = patch[key]
-    if (incoming === undefined) continue
+    if (typeof incoming !== 'string') continue
     const trimmed = incoming.trim()
     if (trimmed) {
       merged[key] = trimmed
-    } else if (key === 'sessionToken' || key === 'clientSecret' || key === 'tenantId' || key === 'tokenEndpoint') {
+    } else if (['sessionToken', 'clientSecret', 'tenantId', 'tokenEndpoint'].includes(key)) {
       delete merged[key]
     }
   }
   return normalizeCredentials(kind, merged)
 }
 
-function normalizeCredentials(kind: StorageKind, credentials: StorageCredentialsInput): StorageCredentialsInput {
+function normalizeCredentials(kind: StorageKind, credentials: StoredCredentials): StoredCredentials {
+  if (isCookieCloudPrimaryDrive(kind) && credentials.cookieCloud) {
+    return { cookieCloud: true }
+  }
+  if (credentials.applicationToken && credentials.clientId && credentials.clientSecret) {
+    return {
+      clientId: credentials.clientId,
+      clientSecret: credentials.clientSecret,
+      applicationToken: credentials.applicationToken,
+    }
+  }
+  const driveSession = (
+    kind === 'pikpak' ? (credentials.personalAccessToken ?? credentials.driveSession) : credentials.driveSession
+  )?.trim()
+  if (isDeviceDrive(kind) && credentials.clientId && credentials.refreshToken) {
+    return {
+      clientId: credentials.clientId,
+      clientSecret: credentials.clientSecret,
+      refreshToken: credentials.refreshToken,
+    }
+  }
+  if (isSessionDrive(kind)) {
+    if (!driveSession || /[\r\n]/u.test(driveSession))
+      throw new StorageValidationError('credentials.personalAccessToken', 'Sign in to the drive first.')
+    return { driveSession }
+  }
   if (kind === 's3') {
     const accessKeyId = credentials.accessKeyId?.trim()
     const secretAccessKey = credentials.secretAccessKey?.trim()
@@ -686,6 +882,7 @@ function toSummary(record: StorageRecord): StorageSummary {
     isDefault: record.isDefault,
     isEnabled: record.isEnabled,
     credentialsConfigured: Boolean(record.credentialsEncrypted),
+    ...(record.options.cookieCloud ? { cookieCloud: true } : {}),
     healthStatus: record.healthStatus,
     healthMessage: record.healthMessage,
     healthCheckedAt: record.healthCheckedAt,
