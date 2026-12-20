@@ -1,4 +1,3 @@
-import type { ProRequirement } from '@shared/editions'
 import type {
   ConnectorSummary,
   ConnectorSyncJobStatus,
@@ -27,7 +26,6 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Row, SettingsCard, settingsButtonClassName } from '@/features/account/account-settings'
-import { ProRequiredDialog, proRequirementOf } from '@/features/license/pro-gate'
 import { type MusicProfileUiModule, musicProfileUiModules } from '@/features/music-platforms/registry'
 import {
   addImportList,
@@ -47,7 +45,6 @@ import {
   updateConnector,
   updateImportList,
 } from '@/lib/api'
-import { useSession } from '@/lib/identity'
 import { queryKeys } from '@/lib/query-keys'
 import { cn } from '@/lib/utils'
 
@@ -606,8 +603,6 @@ function AddListDialog() {
   const [url, setUrl] = useState('')
   const [frequency, setFrequency] = useState<ImportListFrequency>('daily')
   const [policy, setPolicy] = useState<ImportPolicy>('save')
-  const [requirement, setRequirement] = useState<ProRequirement | null>(null)
-  const session = useSession()
   const imdb = IMDB_LINK.test(url.trim())
   const add = useMutation({
     mutationFn: () => addImportList({ url: url.trim(), frequency, policy }),
@@ -617,67 +612,57 @@ function AddListDialog() {
       setUrl('')
       toast.success(t('listAdded'))
     },
-    onError: (error) => {
-      const found = proRequirementOf(error)
-      if (found && session.data?.user?.role === 'admin') {
-        setOpen(false)
-        setRequirement(found)
-      } else if (found) toast.error(t('listLimitMember'))
-      else toast.error(error instanceof Error ? error.message : t('listAddFailed'))
-    },
+    onError: (error) => toast.error(error instanceof Error ? error.message : t('listAddFailed')),
   })
   return (
-    <>
-      <ProRequiredDialog requirement={requirement} onClose={() => setRequirement(null)} />
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogTrigger render={<button type="button" className={settingsButtonClassName} />}>
-          <Plus aria-hidden="true" />
-          {t('listAdd')}
-        </DialogTrigger>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t('listAddTitle')}</DialogTitle>
-            <DialogDescription>{t('listLinksDescription')}</DialogDescription>
-          </DialogHeader>
-          <form
-            className="grid gap-4"
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!imdb) add.mutate()
-            }}
-          >
-            <div className="grid gap-2">
-              <label htmlFor="settings-list-url" className="text-sm">
-                {t('listUrl')}
-              </label>
-              <Input
-                id="settings-list-url"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
-                placeholder="https://letterboxd.com/…/list/…"
-                inputMode="url"
-                required
-                aria-describedby="settings-list-url-hint"
-              />
-              <p
-                id="settings-list-url-hint"
-                role={imdb ? 'status' : undefined}
-                className={cn('text-[13px]', imdb ? 'text-ink' : 'text-ink-3')}
-              >
-                {imdb ? t('listImdbViaMdblist') : t('listImdbHint')}
-              </p>
-            </div>
-            <ListChoices frequency={frequency} policy={policy} onFrequency={setFrequency} onPolicy={setPolicy} />
-            <DialogFooter>
-              <Button type="submit" disabled={!url.trim() || imdb || add.isPending}>
-                {add.isPending ? <LoaderCircle className="animate-spin" /> : null}
-                {t('listAdd')}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger render={<button type="button" className={settingsButtonClassName} />}>
+        <Plus aria-hidden="true" />
+        {t('listAdd')}
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t('listAddTitle')}</DialogTitle>
+          <DialogDescription>{t('listLinksDescription')}</DialogDescription>
+        </DialogHeader>
+        <form
+          className="grid gap-4"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!imdb) add.mutate()
+          }}
+        >
+          <div className="grid gap-2">
+            <label htmlFor="settings-list-url" className="text-sm">
+              {t('listUrl')}
+            </label>
+            <Input
+              id="settings-list-url"
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              placeholder="https://letterboxd.com/…/list/…"
+              inputMode="url"
+              required
+              aria-describedby="settings-list-url-hint"
+            />
+            <p
+              id="settings-list-url-hint"
+              role={imdb ? 'status' : undefined}
+              className={cn('text-[13px]', imdb ? 'text-ink' : 'text-ink-3')}
+            >
+              {imdb ? t('listImdbViaMdblist') : t('listImdbHint')}
+            </p>
+          </div>
+          <ListChoices frequency={frequency} policy={policy} onFrequency={setFrequency} onPolicy={setPolicy} />
+          <DialogFooter>
+            <Button type="submit" disabled={!url.trim() || imdb || add.isPending}>
+              {add.isPending ? <LoaderCircle className="animate-spin" /> : null}
+              {t('listAdd')}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

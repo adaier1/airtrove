@@ -286,6 +286,14 @@ Feature: Requests
     When a same-drive share fails to transfer and a 1080p share on another connected drive matches by digest
     Then the 1080p share is reused on the target storage and filed into the library with no download dispatched, before a 4K torrent is downloaded
     And a cross-drive share whose digest the target cannot reuse falls through to the next candidate before any download starts
+    And a drive is offered as a cross-drive source only when its share listings carry a digest the target can reuse alone
+
+  @requests/cross-disk-instant-refused @unit
+  Scenario: A cross-drive copy that cannot complete ends as a failed attempt that says why
+    Given a share on another drive brought in by hand onto a target drive
+    When the target drive refuses the copy, such as for lack of space, or the share lists no digest for its file
+    Then the attempt is recorded as failed rather than left transferring
+    And the answer names the reason, so a missing digest is not reported as content the target lacks
 
   @requests/cross-disk-instant-resumes @unit
   Scenario: A cross-drive share transfer that was interrupted resumes without rewriting the files it already confirmed
@@ -354,6 +362,19 @@ Feature: Requests
     Given an administrator on an instance whose indexer offers shares
     When they search by hand for a film or a season, from the title's page or from its request
     Then shares are listed beside torrents and files, each marked with how the chosen drive would bring it in
+
+  @requests/share-search-scope @unit
+  Scenario: Shares are asked for only on the drives the instance can bring them in from
+    Given an instance whose storage transfers shares of its own provider, reuses others by digest, and reads some shares
+    When shares are searched for, automatically for a request or by hand from a title page
+    Then the indexer is asked for exactly the drives a share could be brought in from, on cloudshare searches only
+    And a request whose instance can bring in no share does not search for shares
+
+  @requests/movie-share-search-stops @unit
+  Scenario: A film's share search stops at the first batch that yields a share it can bring in
+    Given an indexer that answers shares in batches
+    When a film request's first batch holds a matching share its storage can transfer
+    Then no further batch is read and the share is brought in
 
   @requests/manual-ingest-order @unit
   Scenario: A search by hand lists releases in the order an automatic search would bring them in

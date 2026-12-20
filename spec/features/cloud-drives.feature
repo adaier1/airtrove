@@ -16,6 +16,7 @@ Feature: Cloud drives
     When the drive is given a file from a share on that service to save to a library folder
     Then the service receives only those files and the library can list, organize and open the saved copies
     And a refused sign-in or inaccessible share never appears to be an empty directory or a successful save
+    And a share that lapses after a number of days stays readable until it lapses, however the service counts its remaining time
 
   @cloud-drives/uploads @unit
   Scenario: Every connected drive accepts uploads from a download node
@@ -32,12 +33,14 @@ Feature: Cloud drives
     When the drive checks the file's hashes and any additional proof that it requests
     Then the confirmed file is archived without uploading parts
     And a miss continues through ordinary part uploads while a refusal cannot be mistaken for a hit
+    And a drive that reports it already has the content is asked to keep it at once, and its refusal continues as an ordinary upload
 
   @cloud-drives/instant-cross @unit
   Scenario: A drive reuses a file another provider lists by its digest
     Given a drive that can reuse content by digest and a file whose digest another connected provider's share listed
     When the storage is asked to transfer that file onto the drive
     Then the drive confirms the hit and the file is archived without reading its bytes
+    And a hex digest is matched whatever case the share listed it in
     And a miss releases the temporary session and leaves nothing in the library
     And an incompatible digest or a proof request never touches the destination
 
@@ -96,3 +99,17 @@ Feature: Cloud drives
     And an administrator can import OpenList tokens with the matching Quark application signing credentials
     And only expired OpenList grants use the OpenList renewal service
     And Quark confirms the account on each new access token before the instance accepts it
+
+  @cloud-drives/quark-large-file-playback @unit
+  Scenario: A large file on Quark plays
+    Given a film of several gigabytes stored on a Quark drive signed in through its web session
+    When it is played
+    Then Airtrove asks Quark for the file as Quark's PC client, which serves files above the web size limit, and streams it with the same headers
+
+  @cloud-drives/quark-playback @unit
+  Scenario: A film on Quark plays in the browser from Quark's own transcode
+    Given a film stored on a Quark drive, which Quark serves to its account at full speed only as a transcode
+    When it is played in Airtrove's web player
+    Then Airtrove streams the best transcode the account may watch, as Quark's own page does
+    And a file Quark has no transcode for is streamed as itself
+

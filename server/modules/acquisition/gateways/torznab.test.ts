@@ -91,12 +91,48 @@ describe('Torznab indexers [spec: indexing/torznab]', () => {
     })
   })
 
+  it('keeps the file name an indexer reports beside the title', () => {
+    const [share] = parseTorznabFeed(`<rss><channel>
+      <item>
+        <title>挽救计划 Project Hail Mary (2026)</title>
+        <guid>quark:abc</guid>
+        <link>https://pan.quark.cn/s/abc</link>
+        <torznab:attr name="protocol" value="cloudshare" />
+        <torznab:attr name="filename" value="Project.Hail.Mary.2026.2160p.WEB-DL.mkv" />
+      </item>
+    </channel></rss>`)
+    expect(share).toMatchObject({ protocol: 'cloudshare', fileName: 'Project.Hail.Mary.2026.2160p.WEB-DL.mkv' })
+  })
+
   it('sends the protocol parameter when a search asks for one', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response('<rss><channel></channel></rss>', { status: 200 }))
     vi.stubGlobal('fetch', fetch)
     await searchTorznab('http://127.0.0.1:9117/api/', 'secret', { query: 'Film 2023', protocol: 'cloudshare' })
     const url = new URL(String(fetch.mock.calls[0]?.[0]))
     expect(url.searchParams.get('protocol')).toBe('cloudshare')
+  })
+
+  it('sends the drives to search only on a cloudshare search [spec: requests/share-search-scope]', async () => {
+    const sent: Array<string | null> = []
+    vi.stubGlobal('fetch', async (url: URL) => {
+      sent.push(url.searchParams.get('provider'))
+      return new Response('<rss><channel></channel></rss>')
+    })
+    const providers = ['quark', '123pan']
+    await searchTorznab('http://127.0.0.1:9117/api/', 'k', { query: 'Film', protocol: 'cloudshare', providers })
+    await searchTorznab('http://127.0.0.1:9117/api/', 'k', { query: 'Film', providers })
+    await searchTorznab('http://127.0.0.1:9117/api/', 'k', { query: 'Film', protocol: 'cloudshare', providers: [] })
+    const config = { endpoint: 'https://routed.test/api', credentials: {}, options: {} }
+    vi.stubGlobal('fetch', async (url: URL) => {
+      if (url.searchParams.get('t') === 'caps')
+        return new Response('<caps><routing version="1" kinds="movie" protocols="torrent,cloudshare"/></caps>')
+      sent.push(url.searchParams.get('provider'))
+      return new Response('<rss><channel></channel></rss>')
+    })
+    const intent = { kind: 'movie', title: 'Film' } as const
+    await torznabIndexerGateway.search(config, { query: 'Film', intent, protocol: 'cloudshare', providers })
+    await torznabIndexerGateway.search(config, { query: 'Film', intent, providers })
+    expect(sent).toEqual(['quark,123pan', null, null, 'quark,123pan', null])
   })
 
   it('reads the protocols a routing-aware indexer declares', async () => {
