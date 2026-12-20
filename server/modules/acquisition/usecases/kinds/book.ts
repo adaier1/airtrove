@@ -64,7 +64,6 @@ export function createBookAcquisitionKind(library: BookLibraryKind): Acquisition
       if (bookFormat === 'audiobook') {
         return {
           display,
-          mediaKind: 'book',
           target: { kind: 'book', bookFormat: 'audiobook', subject },
           inputs: [
             ...[query, ...others].map((text) => ({
@@ -80,7 +79,6 @@ export function createBookAcquisitionKind(library: BookLibraryKind): Acquisition
       }
       return {
         display,
-        mediaKind: 'book',
         target: { kind: 'book', bookFormat: 'ebook', subject },
         inputs: [
           ...[query, ...others].map((text) => ({
