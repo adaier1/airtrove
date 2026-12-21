@@ -36,6 +36,7 @@ import {
 } from '@/hooks/use-download-task-queries'
 import { useCancelNodeTask } from '@/hooks/use-node-task-queries'
 import { getTmdbLanguage } from '@/i18n'
+import { failureText, peersLabel } from '@/lib/download-labels'
 import { cn, formatBytes } from '@/lib/utils'
 
 const skeletonKeys = ['download-skeleton-1', 'download-skeleton-2', 'download-skeleton-3', 'download-skeleton-4']
@@ -354,7 +355,7 @@ function DownloadTaskCard({ task, onPlay }: { task: DownloadSummary; onPlay: () 
           <h2 className="line-clamp-2 text-balance font-semibold text-xl leading-tight drop-shadow">{displayTitle}</h2>
           {ended && task.errorMessage ? (
             <p className="mt-2 line-clamp-2 max-w-md text-danger text-sm leading-5" title={task.errorMessage}>
-              {task.errorMessage}
+              {failureText(task.failureCode, task.errorMessage, t)}
             </p>
           ) : task.status === 'queued' && task.queueReason ? (
             <p className="mt-2 line-clamp-2 max-w-md text-in-flight text-sm leading-5">
@@ -436,14 +437,18 @@ function getPrimaryProgress(
   return task.status === 'completed' || task.stage === 'uploading' ? progress.upload : progress.download
 }
 
-function getStageMetric(task: DownloadSummary, progress: { value: number; label: string }, t: (key: string) => string) {
+function getStageMetric(
+  task: DownloadSummary,
+  progress: { value: number; label: string },
+  t: (key: string, options?: { count: number }) => string,
+) {
   if (!task.monitoringSupported && task.status === 'submitted')
     return { icon: DownloadCloud, className: 'text-ink/72', label: t('downloadHandedOff') }
   if (task.status === 'running' && task.stage !== 'uploading') {
     return {
       icon: DownloadCloud,
       className: 'text-ink-2',
-      label: `${formatRate(task.downloadBps)}/s · ${progress.label}`,
+      label: [`${formatRate(task.downloadBps)}/s`, progress.label, peersLabel(task, t)].filter(Boolean).join(' · '),
     }
   }
   if (task.status === 'running' && task.stage === 'uploading') {
