@@ -1,6 +1,6 @@
 import { encryptConnectorPayload } from '@server/modules/platform/domain/connector-credentials'
 import { createSecretSealer } from '@server/modules/platform/usecases/secret-sealer'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createStoredFileAccessCache } from '../gateways/stored-file-access-cache'
 import { createStoredFileProxy } from '../gateways/stored-file-proxy'
 import type { StorageDeps, StoredFileProxy, StoredFileRequest } from '../ports'
@@ -173,5 +173,54 @@ describe('[spec: cloud-drives/quark-hls-playback] playing a file its drive strea
     await expect(openArchivedFilePart(deps, secret, { ...input, path: [0] })).rejects.toMatchObject({
       reason: 'file-not-found',
     })
+  })
+
+  it('serves a stalled HLS playlist from a dialed answer with no drive address in it', async () => {
+    vi.useFakeTimers()
+    try {
+      let fetchStarted!: () => void
+      const started = new Promise<void>((resolve) => {
+        fetchStarted = resolve
+      })
+      const fetchImpl = vi.fn(() => {
+        fetchStarted()
+        return new Promise<Response>(() => {})
+      }) as unknown as typeof fetch
+      const dials: Array<{ name: string; headers: Headers; signal: AbortSignal }> = []
+      const dial = vi.fn(async (input: { url: string; headers: Headers; name: string }, signal: AbortSignal) => {
+        dials.push({ name: input.name, headers: new Headers(input.headers), signal })
+        return new Response(master.replaceAll('SIGN', 'v1'), {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        })
+      })
+      const held = await harness(() => ({
+        url: 'https://video-play-h-zb.drive.quark.cn/film/master.m3u8?sign=v1',
+        headers: { Cookie: cookie, Referer: 'https://pan.quark.cn/' },
+        getOnly: true,
+        hls: { domains: ['quark.cn'] },
+      }))
+      const deps = { ...held.deps, storedFileProxy: createStoredFileProxy(fetchImpl, dial) }
+      const promise = openArchivedFile(deps, secret, held.input)
+      await started
+      await vi.advanceTimersByTimeAsync(3000)
+      const top = await promise
+      expect(top.kind).toBe('playlist')
+      const body = top.kind === 'playlist' ? top.body : ''
+      expect(body).toContain('/api/media-files/film/stream/hls/0')
+      expect(body).toContain('/api/media-files/film/stream/hls/1')
+      expect(body).not.toContain('drive.quark.cn')
+      expect(body).not.toContain('sign=')
+      expect(dials.map((call) => call.name)).toEqual([
+        'video-play-h-zb.drive.quark.cn',
+        'VIDEO-PLAY-H-ZB.DRIVE.QUARK.CN',
+      ])
+      expect(dials[0].headers.get('Cookie')).toBe(cookie)
+      expect(dials[0].headers.get('Referer')).toBe('https://pan.quark.cn/')
+      expect(dials[0].signal.aborted).toBe(false)
+      expect(dials[1].signal.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
