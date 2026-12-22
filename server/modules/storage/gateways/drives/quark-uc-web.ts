@@ -2,11 +2,12 @@ import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { DigestRequest, StorageGateway } from '../../ports'
+import { PlaybackRefusedError, type StoredFileRequest } from '../../ports'
 import {
+  type DriveClient,
   type DriveContext,
   type DriveEntry,
   DriveError,
-  type DriveFactory,
   type DrivePage,
   saveUnconfirmed,
 } from './client'
@@ -26,7 +27,7 @@ import {
 } from './drive-request'
 import { abortUpload, beginUpload, finishUpload, signPart, signParts } from './multipart'
 import { listShareFiles, readShareDigests, readShareRanges, transferShare } from './share'
-import { download, listFiles, listFolders, locateUpload, probe, readQuota, removeFile } from './tree'
+import { download, type Files, listFiles, listFolders, locateUpload, probe, readQuota, removeFile } from './tree'
 import type { DrivePart, UploadFactory } from './upload'
 
 const providers = {
@@ -203,7 +204,9 @@ export function quarkApi(context: DriveContext, kind: QuarkOrUC) {
   return { call, headers, origin, domain }
 }
 
-function drive(kind: QuarkOrUC): DriveFactory {
+type PlaybackDrive = DriveClient & { playVideo(file: DriveEntry): Promise<StoredFileRequest | null> }
+
+function drive(kind: QuarkOrUC): (context: DriveContext) => PlaybackDrive {
   return (context) => {
     const { call, headers, origin, domain } = quarkApi(context, kind)
     const rootId = '0'
@@ -222,6 +225,15 @@ function drive(kind: QuarkOrUC): DriveFactory {
         .filter((item) => item.accessable !== false && item.video_info?.url)
         .sort((a, b) => PLAY_RESOLUTIONS.indexOf(a.resolution) - PLAY_RESOLUTIONS.indexOf(b.resolution))[0]
       return best?.video_info?.url ? downloadUrl(best.video_info.url, [domain]) : null
+    }
+
+    function playback(link: URL): StoredFileRequest {
+      return {
+        url: link.href,
+        headers: headers(),
+        getOnly: true,
+        ...(link.pathname.endsWith('.m3u8') && { hls: { domains: [domain] } }),
+      }
     }
 
     async function list(
@@ -350,17 +362,15 @@ function drive(kind: QuarkOrUC): DriveFactory {
         // [spec: cloud-drives/quark-playback]
         const transcode = kind === 'quark' && VIDEO.test(file.name) ? await play(file.id).catch(() => null) : null
         // [spec: cloud-drives/quark-hls-playback]
-        if (transcode)
-          return {
-            url: transcode.href,
-            headers: headers(),
-            getOnly: true,
-            ...(transcode.pathname.endsWith('.m3u8') && { hls: { domains: [domain] } }),
-          }
+        if (transcode) return playback(transcode)
         const payload = await call('file/download', { body: { fids: [file.id] } })
         const link = z.object({ fid: z.literal(file.id).optional(), download_url: nonempty })
         const { data } = checked(z.object({ data: z.tuple([link]) }), payload)
         return { url: downloadUrl(data[0].download_url, [domain]).href, headers: headers(), getOnly: true }
+      },
+      async playVideo(file: DriveEntry) {
+        const link = await play(file.id)
+        return link ? playback(link) : null
       },
       async openShare({ code, passcode }) {
         const payload = await call('share/sharepage/token', {
@@ -453,6 +463,56 @@ function contentMd5(value: string | undefined): string | null {
 
 export const quarkWebDrive = drive('quark')
 export const ucWebDrive = drive('uc')
+
+function declaredSize(headers: Headers, status: number): number {
+  if (status === 206) {
+    const match = /^bytes\s+\d+-\d+\/(\d+)$/iu.exec((headers.get('content-range') ?? '').trim())
+    const total = match ? Number(match[1]) : Number.NaN
+    if (!Number.isSafeInteger(total)) throw new DriveError('unavailable', 'HTTP 206')
+    return total
+  }
+  const length = (headers.get('content-length') ?? '').trim()
+  const total = /^\d+$/u.test(length) ? Number(length) : Number.NaN
+  if (!Number.isSafeInteger(total)) throw new DriveError('unavailable', 'HTTP 200')
+  return total
+}
+
+async function streamedSize(context: DriveContext, request: StoredFileRequest): Promise<number> {
+  let response: Response
+  try {
+    response = await context.fetch(request.url, {
+      method: 'GET',
+      headers: { ...request.headers, Range: 'bytes=0-0' },
+    })
+  } catch {
+    throw new DriveError('unavailable')
+  }
+  await response.body?.cancel().catch(() => {})
+  if (response.status !== 200 && response.status !== 206) throw new DriveError('unavailable', `HTTP ${response.status}`)
+  return declaredSize(response.headers, response.status)
+}
+
+// [spec: cloud-drives/uc-playback]
+const ucFiles: Files = (context) => {
+  const client = ucWebDrive(context)
+  return {
+    ...client,
+    async download(file) {
+      const own = await client.download(file)
+      if (file.sizeBytes === 0) return own
+      if ((await streamedSize(context, own)) === file.sizeBytes) return own
+      let version: StoredFileRequest | null
+      try {
+        version = await client.playVideo(file)
+      } catch (error) {
+        if (error instanceof DriveError && error.reason === 'rejected') throw new PlaybackRefusedError()
+        throw error
+      }
+      if (!version) throw new PlaybackRefusedError()
+      return version
+    },
+  }
+}
 
 const mime = 'application/octet-stream'
 const prepared = z.object({
@@ -634,7 +694,7 @@ export const ucStorageGateway: StorageGateway = {
   listFolders: listFolders(ucWebDrive),
   listFiles: listFiles(ucWebDrive),
   locateUpload: locateUpload(ucWebDrive),
-  createDownloadRequest: download(ucWebDrive),
+  createDownloadRequest: download(ucFiles),
   createMultipartUpload: beginUpload(ucWebDrive, ucWebUpload, ucDigests),
   presignUploadPart: signPart(ucParts),
   presignUploadParts: ucParts,

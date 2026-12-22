@@ -1,5 +1,5 @@
 import type { StorageConfig, StorageGateway } from '../../ports'
-import { DriveProofRequired } from '../../ports'
+import { DriveProofRequired, PlaybackRefusedError } from '../../ports'
 import { joinPath, trimPath, walkFolders } from '../folder-walk'
 import {
   type DriveContext,
@@ -31,6 +31,7 @@ export async function driveCall<T>(operation: () => Promise<T>): Promise<T> {
     return await operation()
   } catch (error) {
     if (error instanceof DriveProofRequired) throw error
+    if (error instanceof PlaybackRefusedError) throw error
     if (error instanceof DriveError) throw new DriveError(error.reason, error.detail, { cause: error })
     throw new DriveError('unavailable')
   }
