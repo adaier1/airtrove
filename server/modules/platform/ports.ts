@@ -1,3 +1,4 @@
+import type { HashSet, HashType } from '@server/kernel/domain/hash-set'
 import type { JobKind, JobStatus } from '@shared/jobs'
 import type {
   CloudAccount,
@@ -29,6 +30,7 @@ export interface SiteSettingsRepo {
   put(row: SiteSettingRow, now: number): Promise<void>
   putIfAbsent(row: SiteSettingRow, now: number): Promise<SiteSettingRow>
   raise(key: SiteSettingKey, value: number, now: number): Promise<void>
+  patch(key: SiteSettingKey, fields: object, now: number): Promise<void>
   delete(keys: readonly SiteSettingKey[], now: number): Promise<void>
 }
 
@@ -48,6 +50,7 @@ export interface SiteSettings {
   set<K extends SiteSettingKey>(key: K, value: SiteSettingValues[K], now: number): Promise<void>
   getOrInsert<K extends SiteSettingKey>(key: K, value: SiteSettingValues[K], now: number): Promise<SiteSettingValues[K]>
   raise(key: NumericSiteSettingKey, value: number, now: number): Promise<void>
+  patch(key: 'hash_cache', fields: Partial<SiteSettingValues['hash_cache']>, now: number): Promise<void>
   delete(keys: readonly SiteSettingKey[], now: number): Promise<void>
 }
 
@@ -145,7 +148,27 @@ export interface HashCachePermitClaims {
   now: number
 }
 
+export type HashKey =
+  | { size: number; hash: { type: Exclude<HashType, 'part4mMd5' | 'part10mMd5'>; value: string } }
+  | { torrentFile: { infoHash: string; path: string } }
+
+export interface HashAnswer {
+  size: number
+  hashes: HashSet
+}
+
+export type HashOutcomeResult = 'hit' | 'miss' | 'landing-passed' | 'landing-failed'
+
+export interface HashOutcome {
+  lookupId: string
+  drive: string
+  result: HashOutcomeResult
+  hashes: HashSet
+}
+
 export interface HashCache {
+  lookUp(key: InstanceKey, endpoint: string, lookupId: string, hashKey: HashKey): Promise<HashAnswer | null>
+  putOutcome(key: InstanceKey, endpoint: string, outcome: HashOutcome): Promise<void>
   readSettings(key: InstanceKey, endpoint: string): Promise<HashCacheSettings>
   saveSettings(
     key: InstanceKey,
