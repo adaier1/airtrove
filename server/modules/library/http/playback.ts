@@ -5,6 +5,7 @@ import { credentialsSecret } from '@server/modules/storage'
 import { PLAYER_KINDS } from '@shared/types/library'
 import type { Hono } from 'hono'
 import { z } from 'zod'
+import { listEmbeddedTracks } from '../usecases/embedded-tracks'
 import {
   getPlayerPreferences,
   listFileSubtitles,
@@ -29,6 +30,19 @@ export function registerPlaybackRoutes(routes: Hono<LibraryEnv>) {
         params.data.fileId,
         (subtitleId) => `${api}/subtitles/${encodeURIComponent(subtitleId)}/vtt`,
       )
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(boundedCollection(items))
+    } catch (error) {
+      if (error instanceof ResourceNotFoundError) return problem(c, 404, 'not-found', error.message)
+      throw error
+    }
+  })
+
+  routes.get('/media-files/:fileId/embedded-tracks', async (c) => {
+    const params = fileParamsSchema.safeParse(c.req.param())
+    if (!params.success) return problem(c, 404, 'not-found', 'File not found')
+    try {
+      const items = await listEmbeddedTracks(c.get('deps'), credentialsSecret(c), params.data.fileId)
       c.header('Cache-Control', 'private, no-store')
       return c.json(boundedCollection(items))
     } catch (error) {
