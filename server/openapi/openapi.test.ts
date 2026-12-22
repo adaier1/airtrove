@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { app } from '@server/app'
 import { describe, expect, it } from 'vitest'
 import { BOUNDED_COLLECTIONS, openapiDocument } from './openapi'
@@ -180,6 +181,26 @@ describe('resource OpenAPI contract', () => {
       atLeastOne: ['q', 'artist', 'title', 'genre', 'year'],
     })
     expect(parameter(paths['/catalog/movies'].get, 'year').schema.maximum).toBe(new Date().getUTCFullYear() + 2)
+  })
+
+  it('describes downloaders without the endpoint and credentials nodes never had', () => {
+    const schemas = document.components.schemas as unknown as Record<
+      string,
+      { properties?: Record<string, unknown>; required?: string[] }
+    >
+    for (const name of ['Downloader', 'DownloaderInput', 'DownloaderPatch']) {
+      for (const field of ['endpoint', 'credentials', 'configuredCredentials']) {
+        expect(schemas[name]?.properties, `${name}.${field}`).not.toHaveProperty(field)
+      }
+    }
+    expect(schemas.DownloaderInput?.required).toEqual(['kind', 'options', 'enabled'])
+    const written = JSON.parse(readFileSync(new URL('../../docs/openapi.json', import.meta.url), 'utf8')) as {
+      components: { schemas: Record<string, unknown> }
+    }
+    const generated = openapiDocument({ resourceUrl: 'https://app.example.test/api' })
+    for (const name of ['Downloader', 'DownloaderInput', 'DownloaderPatch'] as const) {
+      expect(written.components.schemas[name]).toEqual(generated.components.schemas[name])
+    }
   })
 
   it('describes download lifecycle and audio semantically', () => {
