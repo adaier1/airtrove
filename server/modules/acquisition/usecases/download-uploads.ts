@@ -148,6 +148,7 @@ async function archiveManifest(
       `This download node is too old to upload to the ${storage.name} storage, which takes the parts of a file only in order; update the download node and retry the download.`,
     )
   }
+  const needsPartHashState = gateway.needsPartHashState?.(config) === true
   const sources = new Set(input.files.map((file) => normalizePath(file.path) ?? file.path))
   if (sources.size !== input.files.length) throw new ResourceConflictError('Duplicate file in upload manifest.')
   const directories = config.options.directories
@@ -199,7 +200,7 @@ async function archiveManifest(
       if (existing.status !== 'open' || gateway.uploadMode !== 'sequential') {
         entries.push({
           sourcePath: placement.sourcePath,
-          upload: await resumeSession(gateway, config, existing, claims),
+          upload: await resumeSession(gateway, config, existing, claims, undefined, needsPartHashState),
         })
         continue
       }
@@ -212,7 +213,7 @@ async function archiveManifest(
       if (uploaded) {
         entries.push({
           sourcePath: placement.sourcePath,
-          upload: await resumeSession(gateway, config, existing, claims, uploaded),
+          upload: await resumeSession(gateway, config, existing, claims, uploaded, needsPartHashState),
         })
         continue
       }
@@ -308,7 +309,10 @@ async function archiveManifest(
       }
       if (!raced || raced.requestHash !== requestHash || raced.objectKey !== objectKey)
         throw new IdempotencyConflictError()
-      entries.push({ sourcePath: placement.sourcePath, upload: await resumeSession(gateway, config, raced, claims) })
+      entries.push({
+        sourcePath: placement.sourcePath,
+        upload: await resumeSession(gateway, config, raced, claims, undefined, needsPartHashState),
+      })
       continue
     }
     if (isInstant) {
@@ -317,8 +321,8 @@ async function archiveManifest(
       continue
     }
     const session = created.initialParts
-      ? toSession(record, created.initialParts.slice(0, MAX_INITIAL_GRANTS), gateway)
-      : await resumeSession(gateway, config, record, claims)
+      ? toSession(record, created.initialParts.slice(0, MAX_INITIAL_GRANTS), gateway, needsPartHashState)
+      : await resumeSession(gateway, config, record, claims, undefined, needsPartHashState)
     entries.push({ sourcePath: placement.sourcePath, upload: session })
   }
 
@@ -342,15 +346,20 @@ async function resumeSession(
   upload: DownloadUploadRecord,
   claims: GrantScope,
   uploaded = gateway.relayPart ? upload.completedParts : undefined,
+  needsPartHashState = false,
 ): Promise<DownloadUploadSession> {
   if (upload.status !== 'open') return toSession(upload, [])
   const held = new Set(uploaded?.map((part) => part.partNumber))
   const missing: number[] = []
-  for (let number = 1; number <= upload.partCount && missing.length < MAX_INITIAL_GRANTS; number++) {
-    if (!held.has(number)) missing.push(number)
+  if (needsPartHashState) {
+    if (!held.has(1)) missing.push(1)
+  } else {
+    for (let number = 1; number <= upload.partCount && missing.length < MAX_INITIAL_GRANTS; number++) {
+      if (!held.has(number)) missing.push(number)
+    }
   }
   const parts = missing.length ? await presignPartBatch(gateway, config, claims, upload, missing) : []
-  const session = toSession(upload, parts, gateway)
+  const session = toSession(upload, parts, gateway, needsPartHashState)
   if (uploaded) session.uploadedParts = uploaded.filter((part) => part.partNumber <= upload.partCount)
   return session
 }
@@ -372,6 +381,7 @@ export async function createDownloadUploadPartGrants(
   downloadId: string,
   uploadId: string,
   partNumbers: number[],
+  sha1States?: string[],
 ): Promise<{ uploadId: string; grants: DownloadUploadPartGrant[] }> {
   const { download, upload } = await loadScopedUpload(deps, claims, downloadId, uploadId)
   if (ENDED_STATUSES.includes(download.status) || upload.expiresAt <= Date.now())
@@ -379,15 +389,29 @@ export async function createDownloadUploadPartGrants(
   if (upload.status !== 'open') {
     throw new ResourceConflictError(`Cannot issue part grants for a ${upload.status} upload session.`)
   }
+  const stateByPart = new Map<number, string>()
+  if (sha1States) {
+    for (const [index, partNumber] of partNumbers.entries()) stateByPart.set(partNumber, sha1States[index])
+  }
   const uniqueParts = [...new Set(partNumbers)].sort((a, b) => a - b)
   for (const partNumber of uniqueParts) {
     if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > upload.partCount) {
       throw new ResourceConflictError(`Part number ${partNumber} is out of range (1..${upload.partCount}).`)
     }
   }
-  const { config } = await resolveStorageConfig(deps, credentialsSecret, upload.storageId)
+  const { record: storage, config } = await resolveStorageConfig(deps, credentialsSecret, upload.storageId)
   const gateway = requireStorageGateway(deps, config.kind)
-  const grants = await presignPartBatch(gateway, config, claims, upload, uniqueParts)
+  if (gateway.needsPartHashState?.(config)) {
+    for (const partNumber of uniqueParts) {
+      if (partNumber > 1 && !stateByPart.get(partNumber)) {
+        throw new ResourceConflictError(
+          `This download node is too old to upload large files to the ${storage.name} storage; update the download node and retry the download.`,
+        )
+      }
+    }
+  }
+  const alignedStates = sha1States ? uniqueParts.map((partNumber) => stateByPart.get(partNumber) ?? '') : undefined
+  const grants = await presignPartBatch(gateway, config, claims, upload, uniqueParts, alignedStates)
   return { uploadId: upload.id, grants }
 }
 
@@ -499,6 +523,7 @@ async function presignPartBatch(
   claims: GrantScope,
   upload: DownloadUploadRecord,
   partNumbers: number[],
+  sha1States?: string[],
 ): Promise<DownloadUploadPartGrant[]> {
   if (gateway.relayPart) return relayGrants(gateway, config, claims, upload, partNumbers)
   if (gateway.presignUploadParts) {
@@ -509,6 +534,7 @@ async function presignPartBatch(
       partSizeBytes: upload.partSizeBytes,
       totalBytes: upload.totalBytes,
       expiresInSeconds: DEFAULT_GRANT_TTL_SECONDS,
+      ...(sha1States ? { sha1States } : {}),
     })
   }
   return Promise.all(
@@ -540,6 +566,7 @@ function toSession(
   record: DownloadUploadRecord,
   parts?: DownloadUploadPartGrant[],
   gateway?: Pick<StorageGateway, 'uploadMode'>,
+  needsPartHashState = false,
 ): DownloadUploadSession {
   const open = record.status === 'open'
   const resumable = gateway?.uploadMode === 'content_range' && open
@@ -565,5 +592,6 @@ function toSession(
     ...(parts ? { parts } : {}),
     ...(resumable ? { uploadMode: 'content_range' as const, uploadUrl: record.providerUploadId } : {}),
     ...(sequential ? { uploadMode: 'sequential' as const } : {}),
+    ...(needsPartHashState && open ? { partHashState: 'sha1' as const } : {}),
   }
 }

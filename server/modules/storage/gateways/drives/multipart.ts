@@ -205,7 +205,11 @@ export function signParts(uploader: UploadFactory): NonNullable<StorageGateway['
         )
       )
         throw new DriveError('invalid')
-      const parts = await transfer.grants(ref.state, input.partNumbers)
+      const parts = await transfer.grants(
+        ref.state,
+        input.partNumbers,
+        input.sha1States ? { partSizeBytes: ref.partSizeBytes, sha1States: input.sha1States } : undefined,
+      )
       for (const part of parts) {
         if (!requested.delete(part.partNumber)) throw new DriveError('invalid')
         checkUrl(part.url)

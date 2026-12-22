@@ -115,8 +115,14 @@ const partGrantsQuerySchema = z
       .string()
       .regex(/^[1-9][0-9]{0,5}(?:,[1-9][0-9]{0,5}){0,49}$/u)
       .transform((value) => value.split(',').map(Number)),
+    sha1States: z
+      .string()
+      .regex(/^(?:[0-9a-f]{40})(?:,[0-9a-f]{40}){0,49}$/u)
+      .transform((value) => value.split(','))
+      .optional(),
   })
   .strict()
+  .refine((query) => query.sha1States === undefined || query.sha1States.length === query.partNumbers.length)
 
 const completionSchema = z
   .object({
@@ -245,6 +251,7 @@ export function registerDownloadUploadRoutes(routes: Hono<AcquisitionEnv>) {
         params.data.downloadId,
         params.data.uploadId,
         query.data.partNumbers,
+        query.data.sha1States,
       )
       c.header('Cache-Control', 'private, no-store')
       return c.json(result)
