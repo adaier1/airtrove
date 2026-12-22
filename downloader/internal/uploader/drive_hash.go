@@ -65,7 +65,7 @@ func fileSection(f *os.File, h hash.Hash, start, length int64) error {
 }
 
 // [spec: cloud-drives/digests]
-func DriveDigests(ctx context.Context, path string, size int64, challenge *protocol.UploadChallenge) (*protocol.DriveHashes, error) {
+func DriveDigests(ctx context.Context, path string, size int64, challenge *protocol.UploadChallenge, set *HashSet) (*protocol.DriveHashes, error) {
 	if size <= 0 || challenge == nil || len(challenge.Algorithms) == 0 {
 		return nil, errors.New("empty file or digest challenge")
 	}
@@ -82,12 +82,24 @@ func DriveDigests(ctx context.Context, path string, size int64, challenge *proto
 		writers = append(writers, h)
 		finish = append(finish, func() { *target = hex.EncodeToString(h.Sum(nil)) })
 	}
+	if set != nil {
+		writers = append(writers, set)
+	}
 	seen := map[string]bool{}
 	for _, alg := range challenge.Algorithms {
 		if seen[alg] {
 			return nil, errors.New("duplicate digest challenge")
 		}
 		seen[alg] = true
+		if alg == "partMd5" {
+			if partSize := challenge.PartSizeBytes; partSize < 1<<20 || partSize > 100<<20 || size > 50000*partSize {
+				return nil, errors.New("invalid upload digest part size or count")
+			}
+		}
+		if set.covers(alg, challenge.PartSizeBytes) {
+			finish = append(finish, func() { set.fill(result, alg, challenge.PartSizeBytes) })
+			continue
+		}
 		switch alg {
 		case "md5":
 			add(md5.New(), &result.MD5)
@@ -97,13 +109,13 @@ func DriveDigests(ctx context.Context, path string, size int64, challenge *proto
 			add(sha256.New(), &result.SHA256)
 		case "prefixMd5":
 			h := md5.New()
-			if err := fileSection(f, h, 0, min(size, 256<<10)); err != nil {
+			if err := fileSection(f, h, 0, min(size, prefixMD5Bytes)); err != nil {
 				return nil, err
 			}
 			result.PrefixMD5 = hex.EncodeToString(h.Sum(nil))
 		case "prefixSha1":
 			h := sha1.New()
-			if err := fileSection(f, h, 0, min(size, 128<<10)); err != nil {
+			if err := fileSection(f, h, 0, min(size, prefixSHA1Bytes)); err != nil {
 				return nil, err
 			}
 			result.PrefixSHA1 = hex.EncodeToString(h.Sum(nil))
@@ -113,9 +125,6 @@ func DriveDigests(ctx context.Context, path string, size int64, challenge *proto
 			finish = append(finish, func() { result.GCID = hex.EncodeToString(digest.Sum(nil)) })
 		case "partMd5":
 			partSize := challenge.PartSizeBytes
-			if partSize < 1<<20 || partSize > 100<<20 || size > 50000*partSize {
-				return nil, errors.New("invalid upload digest part size or count")
-			}
 			result.PartSizeBytes = partSize
 			blocks = append(blocks, &blockDigest{hash: md5.New(), length: partSize, record: func(sum []byte) { result.PartMD5 = append(result.PartMD5, hex.EncodeToString(sum)) }})
 		default:
