@@ -130,6 +130,28 @@ export function createS3StorageGateway(
       }
       return objectKey
     },
+
+    // [spec: storages/stored-file-removed]
+    async removeFile(config, file) {
+      if ('fileId' in file) {
+        throw new S3StorageError('S3 cannot delete a file by remote id; use its object key and size.')
+      }
+      const target = buildS3Url(config, file.objectKey)
+      const head = await signedFetch(fetchImpl, config, 'HEAD', target, {}, '', now())
+      if (head.status === 404) return
+      if (!head.ok) {
+        throw new S3StorageError(`S3 HeadObject failed with HTTP ${head.status}.`, head.status)
+      }
+      const length = head.headers.get('Content-Length')?.trim()
+      if (!length || !/^\d+$/u.test(length) || !Number.isSafeInteger(Number(length))) {
+        throw new S3StorageError('S3 HeadObject response did not report a usable Content-Length.')
+      }
+      if (Number(length) !== file.sizeBytes) return
+      const deletion = await signedFetch(fetchImpl, config, 'DELETE', buildS3Url(config, file.objectKey), {}, '', now())
+      if (!deletion.ok && deletion.status !== 404) {
+        throw new S3StorageError(`S3 DeleteObject failed with HTTP ${deletion.status}.`, deletion.status)
+      }
+    },
   }
 }
 

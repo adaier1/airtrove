@@ -285,6 +285,39 @@ export function createOneDriveStorageGateway(
       }
       return objectKey
     },
+
+    // [spec: storages/stored-file-removed]
+    async removeFile(config, file) {
+      const accessToken = await exchangeRefreshToken(fetchImpl, config)
+      const drive = `${graphBaseUrl(config)}/v1.0/${resolveDrivePath(config.bucket)}`
+      const response = await fetchImpl(
+        `${drive}/root:/${encodeGraphItemPath(file.objectKey)}?$select=id,size,file,folder`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+      )
+      if (response.status === 404) return
+      if (!response.ok) {
+        throw new OneDriveStorageError(`OneDrive get item failed with HTTP ${response.status}.`, response.status)
+      }
+      let item: { id?: unknown; size?: unknown; file?: unknown; folder?: unknown }
+      try {
+        item = (await response.json()) as typeof item
+      } catch (cause) {
+        throw new OneDriveStorageError('OneDrive get item response was not valid JSON.', response.status, { cause })
+      }
+      if (typeof item.id !== 'string' || !item.id.trim()) {
+        throw new OneDriveStorageError('OneDrive get item response did not include an id.')
+      }
+      if (!item.file) return
+      const isTheFile = 'fileId' in file ? item.id === file.fileId : item.size === file.sizeBytes
+      if (!isTheFile) return
+      const deletion = await fetchImpl(`${drive}/items/${encodeURIComponent(item.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      })
+      if (!deletion.ok && deletion.status !== 404) {
+        throw new OneDriveStorageError(`OneDrive delete item failed with HTTP ${deletion.status}.`, deletion.status)
+      }
+    },
   }
 }
 
