@@ -308,6 +308,7 @@ export interface CreateMultipartUploadResult {
   initialParts?: DownloadUploadPartGrant[]
   uploadedParts?: Array<{ partNumber: number; etag: string }>
   instant?: boolean
+  isUnproven?: true
   resultEtag?: string | null
   expiresAt?: number
 }
@@ -352,6 +353,15 @@ export interface TransferShareInput extends ShareInput {
   checkpoint: (next: CopyProgress) => Promise<void>
 }
 
+export type ReadRange = (range: ByteRange, signal: AbortSignal) => Promise<Uint8Array | null>
+
+export interface ContentToProve {
+  sizeBytes: number
+  sha1: string
+  read: ReadRange
+  signal: AbortSignal
+}
+
 export type FileToRemove = { objectKey: string } & ({ fileId: string } | { sizeBytes: number })
 
 export interface StorageGateway {
@@ -375,6 +385,8 @@ export interface StorageGateway {
   readonly rangeProof?: true
   /** [spec: downloads/hash-cache/share-looked-up] */
   lookedUpHashes?(config: StorageConfig): readonly HashType[] | null
+  /** [spec: downloads/hash-cache/spot-check-answered] */
+  proveContent?(config: StorageConfig, input: ContentToProve): Promise<CreateMultipartUploadInput['contentHash'] | null>
   /** [spec: downloads/hash-cache/landing-undone] */
   removeFile?(config: StorageConfig, file: FileToRemove): Promise<void>
   readonly relayPart?: (
