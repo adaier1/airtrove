@@ -12,6 +12,7 @@ export {
   type TorrentFile,
   type Viewer,
 } from './domain/availability'
+export type { TorrentLookUp } from './domain/checked-pieces'
 export type { DownloadRecord } from './domain/download'
 export type { StreamFile, StreamLayout } from './domain/download-stream'
 export {
@@ -117,6 +118,7 @@ export type { AcquisitionKind, AcquisitionKindDeps, SearchPlan, TitleCardRead } 
 export { createMusicAcquisitionKind, songSearchPlan, wantedRecording } from './usecases/kinds/music'
 export { createVideoAcquisitionKind, type VideoAcquisitionKind } from './usecases/kinds/video'
 export { resetLiveEventThrottle } from './usecases/live-events'
+export { lookedUpHashesTried, savedFileRejected } from './usecases/looked-up-copy'
 export { getNodeTask, listNodeTasks } from './usecases/node-tasks'
 export {
   findListedRelease,
@@ -129,7 +131,6 @@ export {
   type ShareIngestInput,
   type ShareIngestResult,
 } from './usecases/share-ingest'
-export { lookedUpHashesTried, savedFileRejected } from './usecases/share-lookup'
 export { sealStoredSharePasscodes } from './usecases/share-passcode-sealing'
 export {
   ShareTransferError,
@@ -138,4 +139,5 @@ export {
   transferShareRelease,
 } from './usecases/share-transfer'
 export { assertStorageHasRoom, pickTargetStorage } from './usecases/storage-routing'
+export { lookUpTorrentFile, planTorrentLookUps } from './usecases/torrent-lookup'
 export { refileUnfiledUploads } from './usecases/unfiled-uploads'

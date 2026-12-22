@@ -1,4 +1,3 @@
-import type { ArchivedFile } from '@server/kernel/domain/media-file'
 import { generateUuidV7 } from '@server/kernel/domain/uuidv7'
 import {
   IdempotencyConflictError,
@@ -15,16 +14,26 @@ import {
   openRapidUploadChallenge,
   type RapidUploadChallenge,
   redeemRapidUploadTicket,
+  removeSavedFile,
   resolveStorageConfig,
   type StorageGateway,
 } from '@server/modules/storage'
 import type { DownloadUploadSession, LeftOutFile } from '@shared/types/acquisition'
 import type { DownloadUploadPartGrant, StorageKind } from '@shared/types/storage'
-import type { DownloadRecord, DownloadUploadPartRecord, DownloadUploadRecord } from '../ports'
+import type { DownloadUploadPartRecord, DownloadUploadRecord } from '../ports'
 import { type DownloadedFile, normalizePath, planArchive } from './archive'
+import {
+  archivedFileKey,
+  archivedObjectKey,
+  claimArchive,
+  completeDownloadIfArchived,
+  ENDED_STATUSES,
+  LOOKED_UP_REQUEST,
+  publishArchivedFile,
+  requireDownloadUploadsRepo,
+} from './archived-files'
 import type { Deps } from './deps'
-import { downloadArchivedOf, downloadCompletedOf, downloadFailedOf } from './download-events'
-import { releaseDownloadStream } from './download-streams'
+import { downloadFailedOf } from './download-events'
 import { type DownloadUploadTokenClaims, UploadTokenScopeMismatchError } from './download-upload-token'
 import { archiveSubject } from './kinds'
 import { type GrantScope, relayGrants, verifyRelayedParts } from './upload-relay'
@@ -35,6 +44,8 @@ const MAX_INITIAL_GRANTS = 10
 const DEFAULT_GRANT_TTL_SECONDS = 900
 const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000
 const RESUME_PARTS_MODE = 'resume_parts'
+const MANIFEST_CLAIM = { leaseMs: 5_000, waitMs: 45_000 }
+const STAGE_ATTEMPTS = 5
 
 export class NoMatchingFilesError extends NoArchivableFilesError {
   override message = 'No files in this download match the requested work.'
@@ -102,11 +113,34 @@ export async function submitDownloadManifest(
   claims: GrantScope,
   input: DownloadManifestInput,
 ): Promise<DownloadManifestEntry[]> {
+  const target = await resolveStorageConfig(deps, credentialsSecret, claims.storageId)
+  const gateway = requireStorageGateway(deps, target.config.kind)
+  if (gateway.lookedUpHashes?.(target.config)) await endLookUps(deps, claims, input.downloadId)
+  return archiveManifest(deps, credentialsSecret, claims, input, target, gateway)
+}
+
+// [spec: downloads/hash-cache/torrent-not-held-up]
+async function endLookUps(deps: Deps, claims: GrantScope, downloadId: string): Promise<void> {
+  for (let attempt = 0; attempt < STAGE_ATTEMPTS; attempt++) {
+    const { stage, updatedAt } = await uploadingDownload(deps, claims, downloadId)
+    if (stage === 'uploading') break
+    if (await deps.downloadsRepo.update(claims.userId, downloadId, updatedAt, { stage: 'uploading' })) break
+  }
+  const release = await claimArchive(deps, downloadId, MANIFEST_CLAIM)
+  if (!release) throw new ResourceUnavailableError('A file of this download is still being saved. Try again.')
+  await release()
+}
+
+async function archiveManifest(
+  deps: Deps,
+  credentialsSecret: string,
+  claims: GrantScope,
+  input: DownloadManifestInput,
+  { record: storage, config }: Awaited<ReturnType<typeof resolveStorageConfig>>,
+  gateway: StorageGateway,
+): Promise<DownloadManifestEntry[]> {
   const uploadsRepo = requireDownloadUploadsRepo(deps)
   const download = await uploadingDownload(deps, claims, input.downloadId)
-
-  const { record: storage, config } = await resolveStorageConfig(deps, credentialsSecret, claims.storageId)
-  const gateway = requireStorageGateway(deps, config.kind)
   const uploadModes = new Set(input.uploadModes)
   // [spec: storages/parts-in-order-node-outdated]
   if (gateway.uploadMode === 'sequential' && !uploadModes.has('sequential')) {
@@ -124,7 +158,6 @@ export async function submitDownloadManifest(
     await failDownloadOnRefusal(deps, claims.userId, download.id, uploadsRepo)
     throw new NoMatchingFilesError(leftOut)
   }
-  const prefix = config.prefix?.replace(/^\/+|\/+$/gu, '')
   const ticketed = input.uploadTicket
     ? await redeemRapidUploadTicket(credentialsSecret, claims.storageId, config, gateway, input.uploadTicket)
     : null
@@ -140,7 +173,7 @@ export async function submitDownloadManifest(
       content = gateway.digests.algorithms.map((algorithm) => supplied[algorithm])
     }
     const partSizeBytes = normalizePartSize(input.partSizeBytes, placement.sizeBytes)
-    const idempotencyKey = `manifest:${await hashSecret(placement.sourcePath)}`
+    const idempotencyKey = await archivedFileKey(placement)
     const requestHash = await hashSecret(
       JSON.stringify({
         sizeBytes: placement.sizeBytes,
@@ -149,9 +182,19 @@ export async function submitDownloadManifest(
         content,
       }),
     )
-    const objectKey = [prefix, placement.path].filter(Boolean).join('/')
+    const objectKey = archivedObjectKey(config, placement)
     const existing = await uploadsRepo.findByIdempotency(download.id, idempotencyKey)
-    if (existing) {
+    // [spec: downloads/hash-cache/torrent-partly-saved]
+    const lookedUp = existing?.requestHash === LOOKED_UP_REQUEST ? existing : null
+    if (lookedUp?.status === 'completed') {
+      entries.push({ sourcePath: placement.sourcePath, upload: toSession(lookedUp, []) })
+      continue
+    }
+    // [spec: downloads/hash-cache/torrent-saved-unnoticed]
+    if (lookedUp) {
+      const { storageId, objectKey, totalBytes: sizeBytes } = lookedUp
+      await removeSavedFile(deps, credentialsSecret, { storageId, objectKey, sizeBytes })
+    } else if (existing) {
       if (existing.requestHash !== requestHash || existing.objectKey !== objectKey) throw new IdempotencyConflictError()
       if (existing.status !== 'open' || gateway.uploadMode !== 'sequential') {
         entries.push({
@@ -242,6 +285,11 @@ export async function submitDownloadManifest(
     }
     if (existing) {
       const reopened = await uploadsRepo.reopen(download.id, existing.id, existing.updatedAt, {
+        requestHash,
+        objectKey,
+        fileName: record.fileName,
+        contentType: record.contentType,
+        fileCount: record.fileCount,
         partSizeBytes: record.partSizeBytes,
         partCount: record.partCount,
         completedParts: record.completedParts,
@@ -255,6 +303,9 @@ export async function submitDownloadManifest(
       Object.assign(record, { id: reopened.id, createdAt: reopened.createdAt, updatedAt: reopened.updatedAt })
     } else if (!(await uploadsRepo.create(record))) {
       const raced = await uploadsRepo.findByIdempotency(download.id, idempotencyKey)
+      if (raced?.requestHash === LOOKED_UP_REQUEST) {
+        throw new ResourceUnavailableError('A file of this download is still being saved. Try again.')
+      }
       if (!raced || raced.requestHash !== requestHash || raced.objectKey !== objectKey)
         throw new IdempotencyConflictError()
       entries.push({ sourcePath: placement.sourcePath, upload: await resumeSession(gateway, config, raced, claims) })
@@ -382,10 +433,6 @@ export async function completeDownloadUpload(
   return { session: toSession(updatedUpload), created: true }
 }
 
-const ENDED_STATUSES: ReadonlyArray<DownloadRecord['status']> = ['completed', 'canceled', 'failed']
-
-const COMPLETE_ATTEMPTS = 5
-
 // ! End the download on the Worker: the agent's task.failed can be lost on a reconnect.
 // ! A refusal is only terminal before anything uploaded, so a refused replay keeps the download retryable.
 async function failDownloadOnRefusal(
@@ -405,47 +452,6 @@ async function failDownloadOnRefusal(
     storageUploadBps: 0,
   })
   if (failed) await deps.events.publish(downloadFailedOf(failed))
-}
-
-async function completeDownloadIfArchived(
-  deps: Deps,
-  userId: string,
-  downloadId: string,
-  bucket: string,
-  now: number,
-): Promise<void> {
-  const uploads = await requireDownloadUploadsRepo(deps).listByDownload(downloadId)
-  const live = uploads.filter((upload) => upload.status !== 'canceled')
-  const archived = live
-    .filter((upload) => upload.status === 'completed')
-    .sort((a, b) => a.objectKey.localeCompare(b.objectKey, 'en', { numeric: true }) || a.id.localeCompare(b.id))
-  const expected = Math.max(1, ...live.map((upload) => upload.fileCount))
-  const [primary] = archived
-  if (!primary || archived.length < expected) return
-
-  const archivedBytes = archived.reduce((sum, upload) => sum + upload.totalBytes, 0)
-  for (let attempt = 0; attempt < COMPLETE_ATTEMPTS; attempt++) {
-    const download = await deps.downloadsRepo.get(userId, downloadId)
-    if (!download || ENDED_STATUSES.includes(download.status)) return
-    const completed = await deps.downloadsRepo.update(userId, download.id, download.updatedAt, {
-      status: 'completed',
-      stage: null,
-      downloadedBytes: Math.max(download.downloadedBytes, archivedBytes),
-      storageUploadedBytes: archivedBytes,
-      totalBytes: archivedBytes,
-      downloadBps: 0,
-      storageUploadBps: 0,
-      resultObjectId: primary.objectKey,
-      resultName: primary.fileName,
-      resultTargetFolder: bucket,
-      completedAt: new Date(now).toISOString(),
-    })
-    if (!completed) continue
-    await releaseDownloadStream(deps, completed)
-    await deps.events.publish(downloadCompletedOf(completed))
-    return
-  }
-  throw new StaleWriteError()
 }
 
 export async function cancelDownloadUpload(
@@ -524,35 +530,10 @@ function normalizePartSize(requested: number | undefined, totalBytes: number): n
   return Math.max(1, Math.min(MAX_PART_SIZE_BYTES, Math.trunc(requested)))
 }
 
-function requireDownloadUploadsRepo(deps: Deps) {
-  if (!deps.downloadUploadsRepo) throw new ResourceUnavailableError('Download uploads repository is not configured.')
-  return deps.downloadUploadsRepo
-}
-
 function requireStorageGateway(deps: Deps, kind: StorageKind) {
   const gateway = deps.storageGateways?.[kind]
   if (!gateway) throw new ResourceUnavailableError('Storage gateway is not configured.')
   return gateway
-}
-
-async function publishArchivedFile(deps: Deps, download: DownloadRecord, upload: DownloadUploadRecord) {
-  await deps.events.publish(downloadArchivedOf(archivedFile(download, upload)))
-}
-
-function archivedFile(download: DownloadRecord, upload: DownloadUploadRecord): ArchivedFile {
-  return {
-    downloadId: download.id,
-    mediaKey: download.resourceKey,
-    releaseTitle: download.spec.title ?? null,
-    infoHash: download.infoHash,
-    storageId: upload.storageId,
-    objectKey: upload.objectKey,
-    fileName: upload.fileName,
-    contentType: upload.contentType,
-    sizeBytes: upload.totalBytes,
-    fileIdx: upload.fileIdx,
-    category: download.spec.category ?? null,
-  }
 }
 
 function toSession(
